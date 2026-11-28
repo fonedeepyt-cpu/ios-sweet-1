@@ -1,18 +1,23 @@
-# Next: test the display-tick hypothesis for the 0171 "seen" latency (one flag, one boot)
+# Next: fix the visible faults (user, 2026-11-28: ignore fps/smoothness unless it gets worse)
 
-0188a (TEST_LOG): 750 on kernel 0174 is back to present 4.0 ms, metaltest 24/24, 0 freezes. 0171 seen = ~7 ms mean
-(0187x's 16 ms was inflated by the 30 ms copy). App polls (metal 0017, `usleep(200)`) see their fences in ~20 polls,
-so late fences are likely only checked by the display's per-frame `topaz_surface_drawn` (`RedwoodGPU.cpp` ~466).
-7 ms ~= half of 16.7 ms = random phase vs a 60 Hz check.
+Closed 0188b (TEST_LOG): "seen" scales with the display period (7.6 ms @60 Hz, 13.9 ms @30 Hz) = display-check
+latency, not GPU time. Baseline for everything below: 0188a config (kernel 0174, `SWEET_SCALE=2`, `SWEETFB_HZ=60`,
+0188a extra args in TEST_LOG). Boots may be short (user: ~5 min, `sweetgpu_reboot=300`, wait 380).
+Build note: GNU awk first on PATH (`ln -s /usr/local/bin/gawk <dir>/awk`), always check `RAMDISK MATCH`.
 
-Build note: put GNU awk first on PATH (`ln -s /usr/local/bin/gawk <dir>/awk`); with BSD awk `shim/build.sh:21` fails
-silently and `sweet-gpu-image.sh` copies the previous `shim-boot.img`. Always check `RAMDISK MATCH`.
-
-1. Boot 0188b = 0188a with `SWEETFB_HZ=30` only (rung reversible, RAM). Prediction: seen ~16 ms. If seen stays ~7 ms,
-   the hypothesis is wrong: then spec a per-caller tag in `note_done` (waitFence / surface_drawn / reap / freeBuffer).
-2. If confirmed: seen is display latency (up to one frame), not lost GPU time; not a throughput lever. Smoothness work
-   moves to swaps/s (31.9 active, max 58) and frame pacing: decide with the user whether latency (check fences on the
-   GPU IRQ / at flip) or throughput is next.
-3. rdar later, only with a cheap copy (fast path or no scaling); never ship the general copy again.
-4. Optional: restore `com.apple.backboardd.plist` original on the next root flash (CA prefs did nothing for the lines).
-Batch 2 (Dana ports) only after 1-2.
+User's list, ordered by what is already known (one change per build; flag-gated, default off):
+1. Brightness. Cause found (0187x log, `SWEET BL:` lines): 16.7 backboardd calls `setProperties` with
+   `brightness-nits`, `DisplayBrightness` (OSDictionary), `DisplayBrightnessSliderPosition`, `brightness-nits-cap`
+   (65536); patch 0172/0173 `AppleARMBacklight::setProperties` only accepts `brightness`/`BrightnessMilliNits`
+   -> returns Unsupported, no DCS 0x51 write. Fix (kernel 0175, opus-impl): log the nested `DisplayBrightness` keys
+   and map `DisplayBrightnessSliderPosition` (likely 16.16 fixed, 0..65536) to the DCS level. Test: boot with
+   `sweetbacklight=1`, move the slider, expect `SWEET BL: DCS 0x51 level ...` and a visible change (user).
+2. Wallpaper. Cause known (0186r): AegirPoster `CAMetalLayerInvalid`, "unsupported extended range format"; our Metal
+   device refuses the wide-colour/XR pixel format. Find where the format is refused in the metal patch tree.
+3. rdar bar. Gone only with the 828 XR canvas, whose general scaled copy costs 29.9 ms (0187x). Needs a fast copy
+   path (or no scaling) first; never ship the general copy again.
+4. Missing icons/glyph rows: Dana NOTES.md:2268 (LA08 glyph IOSurface row length) - port, default off.
+5. Lines: cause unknown; compare `tools/sweet-shot.py` PNGs before any change.
+6. Full storage: not investigated. First step read-only: what the root reports (df / statfs in the log).
+7. Sound, haptics: Dana batch 2 ports (see git show c4b298b).
+Stop after each item's boot; TEST_LOG row; rewrite this file.
