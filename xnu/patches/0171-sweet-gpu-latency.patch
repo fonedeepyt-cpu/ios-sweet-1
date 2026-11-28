@@ -1,0 +1,128 @@
+From: HakiOS
+Subject: [PATCH 0171] sweet gpu: submission latency split queue/exec/seen (gpu_ts=1, diagnostic)
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index c9e90dd..2fea7d7 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -76,6 +76,7 @@ uint32_t redwood_gpu_last(void);
+ void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+ void redwood_gpu_ts(uint64_t * busy_ticks, uint64_t * exec_ticks, uint64_t * span_ticks, uint32_t * n);   /* 0165 */
+ uint64_t redwood_gpu_now_ticks(void);           /* 0165 */
++void redwood_gpu_latency(uint64_t sum[3], uint64_t max[3], uint32_t * n, uint32_t * neg_q, uint32_t * neg_s);   /* 0171 */
+ void redwood_gpu_report(const char * why);
+ void redwood_gpu_stop(void);
+ uint32_t redwood_gpu_done_fence(void);          /* 0161: SweetAdreno.cpp */
+@@ -1930,6 +1931,16 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			    n ? exec * 10 / 192 / n : 0, n, ticks - gGPUTsTicks, at_ns / NSEC_PER_USEC);
+ 			gGPUTsTicks = ticks;
+ 			gGPUTsAt = at;
++
++			/* 0171: [0] queue (ring write to GPU start), [1] exec, [2] seen (GPU end to first seen done) */
++			uint64_t lsum[3], lmax[3];
++			uint32_t ln, neg_q, neg_s;
++
++			redwood_gpu_latency(lsum, lmax, &ln, &neg_q, &neg_s);
++			IOLog("RedwoodGPU: latency (0171): queue %llu us mean / %llu max, exec %llu us mean / %llu max, "
++			    "seen %llu us mean / %llu max over %u, neg q/s %u/%u\n",
++			    ln ? lsum[0] * 10 / 192 / ln : 0, lmax[0] * 10 / 192, ln ? lsum[1] * 10 / 192 / ln : 0,
++			    lmax[1] * 10 / 192, ln ? lsum[2] * 10 / 192 / ln : 0, lmax[2] * 10 / 192, ln, neg_q, neg_s);
+ 		}
+ 		IOLog("RedwoodGPU: %u waits of %llu us, %u over before they began; %u IOSurfaces taken as buffers in "
+ 		    "%llu us each; %u buffers, %llu MB\n",
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+index dbe68f6..ba35a34 100644
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -57,6 +57,7 @@ uint32_t redwood_gpu_pending_ms(void);         /* 0097: ms the last submission h
+ void redwood_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+ void redwood_gpu_ts(uint64_t *busy_ticks, uint64_t *exec_ticks, uint64_t *span_ticks, uint32_t *n);     /* 0165 */
+ uint64_t redwood_gpu_now_ticks(void);           /* 0165: CP always-on counter, read by the CPU */
++void redwood_gpu_latency(uint64_t sum[3], uint64_t max[3], uint32_t *n, uint32_t *neg_q, uint32_t *neg_s);  /* 0171 */
+ void redwood_gpu_report(const char *why);
+ void redwood_gpu_stop(void);
+ uint32_t redwood_gpu_done_fence(void);          /* 0161 */
+@@ -555,9 +556,18 @@ static uint32_t worked_by[7];
+ /* 0165: GPU timestamps (always-on counter ticks) of the submissions done since redwood_gpu_ts() */
+ static uint64_t ts_exec, ts_busy, ts_first, ts_last, ts_prev_end;
+ static uint32_t ts_n;
++/*
++ * 0171 (gpu_ts=1): the CPU's read of the same counter at each ring write, and per submission
++ * queue = GPU start - ring write, exec = end - start, seen = first seen done - GPU end (ticks);
++ * [0] queue, [1] exec, [2] seen. Written under hw_lock (submit) and read under RedwoodGPU's
++ * gGPULock (every caller of redwood_gpu_done(), redwood_gpu_submit() and the statistics).
++ */
++static uint64_t ts_cpu_at[TIMED];
++static uint64_t lat_sum[3], lat_max[3];
++static uint32_t lat_n, lat_neg_q, lat_neg_s;
+ 
+ static void
+-note_ts(uint32_t f)
++note_ts(uint32_t f, uint64_t seen_at)
+ {
+ 	volatile uint32_t *slot = ts_slot(f);
+ 	uint64_t start = (uint64_t)slot[0] | ((uint64_t)slot[1] << 32);
+@@ -565,6 +575,18 @@ note_ts(uint32_t f)
+ 	if (start == 0 || end == 0 || end < start) {
+ 		return;
+ 	}
++	/* 0171: negative differences (counter reads out of order) count as 0 and are counted */
++	uint64_t cpu_at = ts_cpu_at[f % TIMED], lat[3];
++	if (cpu_at != 0 && seen_at != 0) {
++		lat[0] = start >= cpu_at ? start - cpu_at : (lat_neg_q++, 0);
++		lat[1] = end - start;
++		lat[2] = seen_at >= end ? seen_at - end : (lat_neg_s++, 0);
++		for (int i = 0; i < 3; i++) {
++			lat_sum[i] += lat[i];
++			lat_max[i] = lat[i] > lat_max[i] ? lat[i] : lat_max[i];
++		}
++		lat_n++;
++	}
+ 	ts_exec += end - start;
+ 	uint64_t from = start > ts_prev_end ? start : ts_prev_end;
+ 	ts_busy += end > from ? end - from : 0;
+@@ -581,11 +603,12 @@ note_done(uint32_t now_done)
+ 	uint64_t now = mach_absolute_time();
+ 	/* 0165: past TIMED - 8 at once, the slots may hold newer submissions' timestamps */
+ 	bool ts = gGPUTs != 0 && (uint32_t)(now_done - done_seen) <= TIMED - 8;
++	uint64_t seen_at = ts && (int32_t)(now_done - done_seen) > 0 ? redwood_gpu_now_ticks() : 0;  /* 0171 */
+ 	while ((int32_t)(now_done - done_seen) > 0) {
+ 		uint32_t f = ++done_seen;
+ 		uint64_t ns, us;
+ 		if (ts) {
+-			note_ts(f);
++			note_ts(f, seen_at);
+ 		}
+ 		absolutetime_to_nanoseconds(now - submitted_at[f % TIMED], &ns);
+ 		us = ns / 1000;
+@@ -666,6 +689,20 @@ redwood_gpu_ts(uint64_t *busy_ticks, uint64_t *exec_ticks, uint64_t *span_ticks,
+ 	ts_n = 0;                               /* (ts_prev_end is kept) */
+ }
+ 
++/* 0171: queue / exec / seen sums and maxima in ticks since the last call, then cleared */
++void
++redwood_gpu_latency(uint64_t sum[3], uint64_t max[3], uint32_t *n, uint32_t *neg_q, uint32_t *neg_s)
++{
++	memcpy(sum, lat_sum, sizeof(lat_sum));
++	memcpy(max, lat_max, sizeof(lat_max));
++	*n = lat_n;
++	*neg_q = lat_neg_q;
++	*neg_s = lat_neg_s;
++	bzero(lat_sum, sizeof(lat_sum));
++	bzero(lat_max, sizeof(lat_max));
++	lat_n = lat_neg_q = lat_neg_s = 0;
++}
++
+ /* 0165: CP_ALWAYS_ON_COUNTER (0x980 lo, 0x981 hi) from the CPU, hi-lo-hi */
+ uint64_t
+ redwood_gpu_now_ticks(void)
+@@ -730,6 +767,9 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ 		emit(0);
+ 	}
+ 	submitted_at[fence % TIMED] = mach_absolute_time();
++	if (gGPUTs) {
++		ts_cpu_at[fence % TIMED] = redwood_gpu_now_ticks();     /* 0171: just before the WPTR write */
++	}
+ 	emit(pkt7(CP_EVENT_WRITE, 4));
+ 	emit(CACHE_FLUSH_TS);
+ 	emit((uint32_t)GVA_FENCE);
