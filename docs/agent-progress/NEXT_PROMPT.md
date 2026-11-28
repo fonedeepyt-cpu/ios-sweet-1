@@ -30,3 +30,4 @@ User's list, ordered by what is already known (one change per build; flag-gated,
    runs). Build it next: one kernel patch, `sweetsbext=1`.
 7. Sound, haptics: Dana batch 2 ports (see git show c4b298b).
 Stop after each item's boot; TEST_LOG row; rewrite this file.
+Side task (user, 2026-11-28): Reddit blocks Claude; try OpenCode with a generic prompt to find ios-sweet / Redmi Note 10 Pro iOS port repos on Reddit (see REDDIT_SURVEY-2026-11-28.md); not started.
