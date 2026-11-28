@@ -1,16 +1,18 @@
-# Next phase: port Dana's iOS 16 present path (page flip / GPU copy) to `gpu`, behind a flag
+# Next: batch-1 "final boss" boot (all fixes, one boot, bisect by flags)
 
-Decision 2026-11-28 (`DECISIONS.md`): stay on iOS 16.7.16, `gpu` line. Upstream iOS 26 work: `UPSTREAM_STATUS-2026-11-28.md`.
-Phone: fastboot; root = 0181s + Dana `SweetMetal2.bundle` (additive, harmless: 0183r 20/20 of 24/24 on 0177f).
-`gpu-dana` (`a7ebe65`, worktree `~/Developer/ios-sweet-work/gpu-dana/tree`) is a parts bin only; d02/d03 in its TEST_LOG.
+State 2026-11-28: commit on `gpu` has xnu 0170-0174; CI run 46157816126 builds the batch kernel.
+Root (`work1.raw`, flashed) now has CA prefs `CAEnableDeepFramebuffer/FramebufferCompression/IOSurfaceCompression = NO`
+in `/var/mobile/Library/Preferences/com.apple.backboardd.plist` (orig copy in scratchpad; rollback = restore + reflash).
+Boot 0186r (kernel 0170, CA prefs only, AegirPoster in sweetnull, shots) ran: read `logs/xnu-0186r.txt`, add TEST_LOG row,
+decode shots `python3 -I tools/sweet-shot.py logs/xnu-0186r.txt --out DIR --scale 2` (blur/lines better?).
 
-1. Put the metaltest job back to one pass: mount `work1.raw`, `tools/sweet-metaltest-job.py MOUNT --apply`, detach,
-   flash with `tools/metal-flash-test.sh` (standing yes; state the rung). Confirm with one boot.
-2. Port (opus-impl, from a written spec): Dana's iOS 16 present patches — `sweetfbflip`/`sweetfbgpu`
-   (their 0244-0246: flip, flush guard, GPU present copy; find them in `gpu-dana:xnu/patches`) — onto our kernel
-   (`~/Developer/ios-sweet-work/cxnu`, CI `xnu` workflow on `gpu`), default off. Reviewer before CI.
-   Record source/commit/license in `RESEARCH_LEDGER.md`. Their FB scheduler showed `target=10 Hz` in d03: check what sets it.
-3. A/B on the device at 750x1624 + async (0175e config): flag off vs on; cold, warm, stress; `tools/sweet-fps-summary.py`.
-4. Do not port `sweetmotion` ALS (bit 0x04): it hangs backboardd on our root (d02).
+1. `gh run download 46157816126 -R limonetexd/ios-sweet -D ~/Developer/ios-sweet-work/kernel-0174`; flatten `xnu-kernel/*`, drop `xnu-buildtree`, `shasum -c`.
+2. Build (PATH += ~/Developer/ios-sweet-work/bin):
+   `SWEET_SCALE=xr SWEET_CPUMAX=1 SWEETFB_HZ=60 bash tools/sweet-gpu-image.sh ~/Developer/ios-sweet-work/kernel-0174 0187x "sweetgpu_reboot=600 sweetmetal=1 metal_profile=1 sweetmetal_procs=* sweetnull=backboardd,SpringBoard,metaltest sweetmetal_passlog=1 gpu_pagelist=1 sweet_surfclear_ms=0 gpu_slack=1 sweetmetal_async=1 gpu_ts=1 sweetfb_filter=1 sweetmetal_fc_undef=1 sweetgpu_swipe=90 sweetfbflip=1 sweetbacklight=1 sweetddr=1 sweetshot=45 sweetshot_max=8"`
+3. RAM boot: `bash tools/sweet-boot-test.sh shim/out/shim-boot-0187x.img 0187x 680` (rung: reversible).
+4. Check: rdar bar gone (shots); `SWEET FB: ... 828x1792`; `SWEET BL:` published + level writes; `SWEET DDR: ... MC0 0, SH0 0, ACV 0`;
+   flips 0 timeouts; `RedwoodGPU: latency (0171)` line (queue vs seen = where the 8 ms go); metaltest 24/24; one SpringBoard; fps vs 0185b2.
+5. On failure bisect by image: drop `sweetbacklight`, then `sweetddr`, then `SWEET_SCALE=xrx` (828 with X artwork), then `SWEET_SCALE=2`, then no CPUMAX.
 
-Rules: one change per build/boot; state the rung; a `TEST_LOG.md` row per boot; stop at the phase end and rewrite this file.
+Rules: TEST_LOG row per boot; state the rung; stop after the batch verdict and rewrite this file.
+Batch-2 candidates (researched): L3 clock (Dana 0247, needs cpufreq helper 0126), vibration (Dana 0157/0159/0160/0198 + HAL), speaker audio.
