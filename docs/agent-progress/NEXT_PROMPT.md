@@ -15,4 +15,4 @@ decode shots `python3 -I tools/sweet-shot.py logs/xnu-0186r.txt --out DIR --scal
 5. On failure bisect by image: drop `sweetbacklight`, then `sweetddr`, then `SWEET_SCALE=xrx` (828 with X artwork), then `SWEET_SCALE=2`, then no CPUMAX.
 
 Rules: TEST_LOG row per boot; state the rung; stop after the batch verdict and rewrite this file.
-Batch-2 candidates (researched): L3 clock (Dana 0247, needs cpufreq helper 0126), vibration (Dana 0157/0159/0160/0198 + HAL), speaker audio.
+Batch 2 = ports from Dana (`dana/main` fa8c53a; README: speaker audio, haptics, blur, "no visual bugs", ~37 fps), each default off: haptics 0157/0159/0160/0198 (+ HAL); speaker 0215 coreaudio-pcm-ring + speaker-amp-probe/-control + 0196 virtualaudio HAL + their ADSP daemon (`userspace/wifi/patches`, `wifi.yml`); glyph/widget rows (Dana NOTES.md:2268, LA08 glyph IOSurface row length; their keep-caller-surface-rows / iosurface-plane-row-abi patches); wallpaper = AegirPoster "unsupported extended range format" (0186r). First check each targets the iOS 16 userland, not their iOS 26 line. Also L3 clock (Dana 0247).
