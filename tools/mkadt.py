@@ -77,7 +77,10 @@ def node(name, props=(), children=()):
 GPU_POOL_SIZE = 0x10000000
 
 
-def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False):
+def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wlan=False, amp=False, xr=False, x_art=False):
+    # --xr (batch 1, SPEC_BATCH1-2026-11-28.md): 828x1792 @2x, the iPhone XR / 11 class (414x896 pt);
+    # kernel 0172 selects it from disp0's canvas. Identity and /product stay the iPhone X's.
+    scale2 = scale2 or xr
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
@@ -198,8 +201,8 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(750 if scale2 else 1125)),
-            ('canvas-height', u32(1624 if scale2 else 2436)),
+            ('canvas-width', u32(828 if xr else 750 if scale2 else 1125)),
+            ('canvas-height', u32(1792 if xr else 1624 if scale2 else 2436)),
         ])] + ([
         # Wi-Fi port (--wlan / SWEET_WLAN=1): launchd starts wifid only when the
         # device tree has a node with device_type "wlan" (com.apple.wifid
@@ -243,6 +246,12 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
     ])
 
     product_props = d22ap_product()
+    if product_props and xr and not x_art:
+        # UIKit's status bar provider (Split828) and SpringBoard's display shape
+        # (sb_displayShapeForScreenType:) follow the device's screen class, so
+        # 828x1792 also presents the iPhone XR artwork class: subtype 1792, @2x.
+        xr_art = {'artwork-device-subtype': u32(1792), 'artwork-scale-factor': u32(2)}
+        product_props = [(k, xr_art.get(k, v)) for k, v in product_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Panic log region. /pram reg = <phys size>; it sits just above the
@@ -266,7 +275,7 @@ def build(seed=None, qemu=False, highmem=False, gpupool=False, scale2=False, wla
 
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, amp='--amp' in sys.argv,
+                 gpupool='--gpupool' in sys.argv, scale2='--scale2' in sys.argv, xr='--xr' in sys.argv or '--xr-x-art' in sys.argv, x_art='--xr-x-art' in sys.argv, amp='--amp' in sys.argv,
                  wlan='--wlan' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

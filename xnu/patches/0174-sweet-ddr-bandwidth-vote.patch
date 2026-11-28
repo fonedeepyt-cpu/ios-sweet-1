@@ -1,0 +1,77 @@
+From: HakiOS
+Subject: [PATCH 0174] sweet: DRAM bandwidth vote MC0/SH0/ACV (sweetddr=1, default off), ported from DanaTheScripterAlt/ios-sweet 0169 (MIT, from HackiOS ddr_raise)
+
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 408cee8..431ed41 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -9,6 +9,7 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+@@ -549,7 +550,10 @@ int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
+ int
+ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ {
+-	if (!res || (strcmp(res, "SN15") && strcmp(res, "CN0")) || x > 16 || y > 16 || (!x && !y)) {
++	/* SN15/CN0: the apps SMMU's path (tiny votes); MC0/SH0/ACV: the memory (0174, Dana 0169) */
++	const bool memory = res && (!strcmp(res, "MC0") || !strcmp(res, "SH0") || !strcmp(res, "ACV"));
++	if (!res || (strcmp(res, "SN15") && strcmp(res, "CN0") && !memory) ||
++	    x > (memory ? 0x3fffu : 16u) || y > (memory ? 0x3fffu : 16u) || (!x && !y)) {
+ 		return EPERM;
+ 	}
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+@@ -577,4 +581,29 @@ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++
++/*
++ * 0174: memory bandwidth, ported from DanaTheScripterAlt/ios-sweet 0169 (MIT), which took it from
++ * HackiOS (oosexgang/hackios-xnu-kernel, bsd/dev/hakios.cpufreq.c ddr_raise()). Nothing here votes
++ * for DRAM. Vote what Linux's interconnect driver casts for a busy GPU: the memory controller's BCM
++ * (MC0) and the shared hub with the system cache (SH0) at the most (14-bit x and y), and ACV with the
++ * apps bit (8). Dana ran it on this phone: "SWEET DDR: memory bandwidth vote 16383: MC0 0, SH0 0, ACV 0".
++ * Default off here: sweetddr=1 votes; sweetddrvote=N votes N instead of 0x3fff.
++ */
++void sweet_rpmh_ddr_raise(void);
++void
++sweet_rpmh_ddr_raise(void)
++{
++	uint32_t on = 0, vote = 0x3fff;
++	PE_parse_boot_argn("sweetddr", &on, sizeof(on));
++	PE_parse_boot_argn("sweetddrvote", &vote, sizeof(vote));
++	if (!on || vote == 0 || vote > 0x3fff) {
++		printf("SWEET DDR: no memory bandwidth vote (sweetddr=%u, vote %u)\n", on, vote);
++		return;
++	}
++	const int mc0 = sweet_rpmh_bcm_vote("MC0", vote, vote);
++	const int sh0 = sweet_rpmh_bcm_vote("SH0", vote, vote);
++	const int acv = sweet_rpmh_bcm_vote("ACV", 0, 8);
++	printf("SWEET DDR: memory bandwidth vote %u: MC0 %d, SH0 %d, ACV %d\n", vote, mc0, sh0, acv);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index babba43..e9c4ff7 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -55,6 +55,7 @@ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_pmem_init(void);
++extern void sweet_rpmh_ddr_raise(void);
+ extern void sweet_wlan_smmu_start(void);
+ extern void flame_wlan_init(void);
+ 
+@@ -666,6 +667,7 @@ sweet_ufs_init(void)
+ 	sweet_usb_probe();
+ 	sweet_gpu_init();
+ 	sweet_pmem_init();       /* /dev/pmem, only with sweetpmem=1: bsd/dev/sweet_pmem.c (Wi-Fi 0130) */
++	sweet_rpmh_ddr_raise();  /* sweetddr=1: MC0/SH0 at the most, ACV apps (0174, Dana 0169 / HackiOS) */
+ 	sweet_wlan_smmu_start(); /* sweetsmmuwlan=1|2: BCM votes + WLAN SMMU stream (Wi-Fi 0132) */
+ 	flame_wlan_init();       /* /dev/wlan, en0 + Apple80211 for wifid, only with sweetwifid=1 (Wi-Fi 0135) */
+ 	return 0;

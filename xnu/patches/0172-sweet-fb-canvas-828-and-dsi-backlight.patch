@@ -1,0 +1,538 @@
+From: HakiOS
+Subject: [PATCH 0172] sweet: iPhone XR class 828x1792 @2x canvas (ADT canvas or sweetfb_scale=3) and DSI DCS backlight (sweetbacklight=1, default off), backlight ported from DanaTheScripterAlt/ios-sweet 0130 (MIT)
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -132,10 +132,13 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSCollectionIterator.h>   /* 0173 (Dana 0130 line 9) */
+ #include <IOKit/system.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>                   /* 0173 (Dana 0130 line 14) */
++#include <sys/errno.h>                          /* 0173: ENODEV, ETIMEDOUT */
+ #include <mach/mach_time.h>
+ #include <sys/proc.h>
+ #include <sys/sysctl.h>
+@@ -199,6 +202,40 @@
+ class IOMobileFramebufferUserClient;
+ struct SweetCopyJob;			/* 0141 */
+ 
++/*
++ * 0173 (port of Dana 0130 `sweet-dsi-dcs-backlight`, MIT, lines 22-52): real panel brightness for
++ * the Xiaomi K6 38/0c/0a AMOLED (live FDT: bl_ctrl_dcs, levels 8..2047, DCS long write 0x51 hi lo
++ * in LP mode, sw DMA trigger). The ABL leaves DSI0 (0xae94000, dsi-ctrl-hw-v2.3) streaming in
++ * video mode. A command is queued through the controller's TPG DMA FIFO exactly as the downstream
++ * SM6150 dsi_ctrl_hw_cmn_kickoff_fifo_command(): no memory fetch, so no display-SMMU mapping is
++ * involved; the command engine is enabled only for the transfer, and embedded mode sends it in
++ * blanking.
++ *
++ * iOS finds the backlight by IOPropertyMatch {backlight-control: true} (CoreBrightness BLControl,
++ * PowerLog AppleARMBacklight) and reads IODisplayParameters/brightness/{min,max,value}.
++ * setProperties() accepts brightness as a number or {value}, top level or inside
++ * IODisplayParameters, or BrightnessMilliNits, and logs what userland actually sent.
++ *
++ * 0173 difference from Dana: DEFAULT OFF. Nothing is created, mapped or written unless boot-arg
++ * sweetbacklight=1 (Dana defaults it to 1). sweetbl=N (8..2047) then sends one level after start,
++ * as a hardware check.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++	volatile uint32_t *fDsi;
++	IOLock        *fLock;
++	thread_call_t  fCall;
++	uint32_t       fWanted, fSent, fValue, fFailures;
++	unsigned       fLogged;
++	static void    applyCall(thread_call_param_t owner, thread_call_param_t);
++	int            sendLevel(uint32_t level);
++	void           publish(void);
++	void           request(uint32_t level, uint32_t value);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
+ static uint32_t get32(const uint8_t *p, uint32_t off);   /* 0128: used by the presenter hand-over */
+ 
+ class AppleCLCD : public IOMobileFramebuffer {
+@@ -655,7 +692,25 @@
+ 	PE_parse_boot_argn("sweetfb_scale", &scaleArg, sizeof(scaleArg));
+ 	const bool wantScale = scaleArg == 2 ||
+ 	    (scaleArg == 0 && canvasW == 750 && canvasH == 1624);
+-	if (wantScale && !native && fWidth <= 1080 && fHeight <= 2400) {
++	/*
++	 * 0172: 828x1792 @2x (414x896 pt, iPhone XR / 11 class) -- a real UIKit screen class, unlike
++	 * 750x1624 @2x (the red "rdar" status bar). sweetfb_scale=3 forces it; ADT canvas 828x1792
++	 * selects it. Cropped to the panel aspect: 1080/2400 * 1792 = 806.4 -> 806x1792 at x=11, y=0,
++	 * scaled ~1.340 x 1.339 to the panel by the general scaled copy (nearest, or bilinear with
++	 * sweetfb_filter=1); 0169's exact-1.5x path never matches (1080/806 < 1.5).
++	 */
++	const bool want828 = scaleArg == 3 ||
++	    (scaleArg == 0 && canvasW == 828 && canvasH == 1792);
++	if (want828 && !native && fWidth <= 1080 && fHeight <= 2400) {
++		fLogicalW = 828;
++		fLogicalH = 1792;
++		fOffX = fOffY = 0;
++		fScale = true;
++		fSrcX = 11;
++		fSrcY = 0;
++		fSrcW = 806;
++		fSrcH = 1792;
++	} else if (wantScale && !native && fWidth <= 1080 && fHeight <= 2400) {
+ 		/* 0129: iPhone X @2x in points, cropped 720x1600 and scaled 1.5x to the panel */
+ 		fLogicalW = 750;
+ 		fLogicalH = 1624;
+@@ -666,8 +721,13 @@
+ 		fSrcW = 720;
+ 		fSrcH = 1600;
+ 	}
+-	IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames%s\n", canvasW, canvasH, fLogicalW, fLogicalH,
+-	    fScale ? ", cropped 720x1600 and scaled to the panel" : "");
++	/* 0172: the crop in the log follows fSrcW x fSrcH (720x1600 for 750, 806x1792 for 828) */
++	if (fScale) {
++		IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames, cropped %ux%u and scaled to the panel\n",
++		    canvasW, canvasH, fLogicalW, fLogicalH, fSrcW, fSrcH);
++	} else {
++		IOLog("SWEET FB: device tree canvas %ux%u: %ux%u frames\n", canvasW, canvasH, fLogicalW, fLogicalH);
++	}
+ 	/* 0167: boot-arg sweetfb_filter=1: the scaled copy blends 2x2 source pixels (bilinear); 0 (default) nearest */
+ 	fFilter = 0;
+ 	PE_parse_boot_argn("sweetfb_filter", &fFilter, sizeof(fFilter));
+@@ -887,10 +947,291 @@
+ 	OSSafeReleaseNULL(accel);
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	/*
++	 * 0173 (Dana 0130 lines 61-72, hand-rebased after our 0167/0170 start()): the backlight
++	 * service. DEFAULT OFF: Dana starts it unless sweetbacklight=0; here only sweetbacklight=1
++	 * creates it, so without the boot-arg DSI0 is neither mapped nor read nor written.
++	 */
++	int backlight = 0;
++	PE_parse_boot_argn("sweetbacklight", &backlight, sizeof(backlight));
++	if (backlight == 1) {
++		AppleARMBacklight *bl = new AppleARMBacklight;
++		if (bl == NULL || !bl->init() || !bl->attach(this) || !bl->start(this)) {
++			IOLog("SWEET BL: backlight service not started\n");
++			if (bl != NULL) {
++				bl->detach(this);
++				bl->release();
++			}
++		}
++	} else {
++		IOLog("SWEET BL: backlight service off (sweetbacklight=1 to start it)\n");
++	}
++	return true;
++}
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++/* 0173: Dana 0130 lines 80-95; ml_io_map is declared at the top of this file */
++#define SWEET_DSI0_PA           0x0ae94000ULL
++#define DSI_REG_CTRL            0x004
++#define DSI_REG_DMA_CTRL        0x03c
++#define DSI_REG_DMA_LENGTH      0x04c
++#define DSI_REG_ACK_ERR         0x068
++#define DSI_REG_DMA_TRIGGER     0x090
++#define DSI_REG_TIMEOUT_STATUS  0x0c0
++#define DSI_REG_INT_CTRL        0x110
++#define DSI_REG_TPG_CTRL        0x15c
++#define DSI_REG_TPG_DMA_DATA    0x17c
++#define DSI_REG_TPG_FIFO_RESET  0x1ec
++#define DSI_REG_VERSION         0x1f4
++#define SWEET_BL_MIN            8u
++#define SWEET_BL_MAX            2047u
++#define SWEET_BL_SCALE          65536u
++#define SWEET_BL_PEAK_MNITS     420000u   /* panel-peak-brightness 4200000 x 0.1 mnit */
++
++/* 0173: Dana 0130 lines 97-131 */
++bool
++AppleARMBacklight::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fDsi = (volatile uint32_t *)ml_io_map(SWEET_DSI0_PA, 0x400);   /* Dana 0130 line 105 */
++	if (fDsi == NULL) {
++		return false;
++	}
++	/*
++	 * reads only (Dana 0130 lines 109-115): not in video mode with the controller on -> nothing
++	 * written, ever. 0173 review: checked before anything is allocated; the map is undone.
++	 */
++	const uint32_t ctrl = fDsi[DSI_REG_CTRL / 4], version = fDsi[DSI_REG_VERSION / 4];
++	IOLog("SWEET BL: DSI0 version=%#x ctrl=%#x dma_ctrl=%#x int=%#x\n", version, ctrl,
++	    fDsi[DSI_REG_DMA_CTRL / 4], fDsi[DSI_REG_INT_CTRL / 4]);
++	if ((ctrl & 3) != 3) {
++		IOLog("SWEET BL: DSI0 is not enabled in video mode; no backlight control\n");
++		ml_io_unmap((vm_offset_t)fDsi, 0x400);
++		fDsi = NULL;
++		return false;
++	}
++	/*
++	 * 0173 review: THREAD_CALL_OPTIONS_ONCE (Dana: thread_call_allocate) -- the call never runs
++	 * concurrently with itself, so two sendLevel() never interleave FIFO writes or the CTRL /
++	 * DMA_CTRL save-restore; an enter while it runs makes it run once more afterwards.
++	 */
++	fLock = IOLockAlloc();
++	fCall = thread_call_allocate_with_options(&AppleARMBacklight::applyCall, this,
++	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++	if (fLock == NULL || fCall == NULL) {
++		if (fCall != NULL) {
++			thread_call_free(fCall);
++			fCall = NULL;
++		}
++		if (fLock != NULL) {
++			IOLockFree(fLock);
++			fLock = NULL;
++		}
++		ml_io_unmap((vm_offset_t)fDsi, 0x400);
++		fDsi = NULL;
++		return false;
++	}
++	/* The bootloader's level is not readable without a DCS read; report the
++	 * middle of the range until userland sets one. */
++	IOLockLock(fLock);
++	fValue = SWEET_BL_SCALE / 2;
++	fWanted = fSent = 0;
++	fFailures = 0;
++	IOLockUnlock(fLock);
++	fLogged = 0;
++	setName("backlight");
++	setProperty("backlight-control", true);
++	setProperty("DisplayStateControlSupported", false);
++	publish();
++	registerService();
++	IOLog("SWEET BL: AppleARMBacklight published (DCS 0x51, levels %u..%u)\n", SWEET_BL_MIN, SWEET_BL_MAX);
++	/* Dana 0130 lines 126-129: sweetbl=N, one boot-time test level */
++	uint32_t test = 0;
++	if (PE_parse_boot_argn("sweetbl", &test, sizeof(test)) && test >= SWEET_BL_MIN && test <= SWEET_BL_MAX) {
++		request(test, (uint32_t)(((uint64_t)(test - SWEET_BL_MIN) * SWEET_BL_SCALE) / (SWEET_BL_MAX - SWEET_BL_MIN)));
++	}
++	return true;
++}
++
++/* 0173: Dana 0130 lines 133-153 */
++void
++AppleARMBacklight::publish(void)
++{
++	OSDictionary *params = OSDictionary::withCapacity(1);
++	OSDictionary *brightness = OSDictionary::withCapacity(3);
++	OSNumber *min = OSNumber::withNumber(0ULL, 32);
++	OSNumber *max = OSNumber::withNumber(SWEET_BL_SCALE, 32);
++	OSNumber *value = OSNumber::withNumber(fValue, 32);
++	if (params && brightness && min && max && value) {
++		brightness->setObject("min", min);
++		brightness->setObject("max", max);
++		brightness->setObject("value", value);
++		params->setObject("brightness", brightness);
++		setProperty("IODisplayParameters", params);
++	}
++	OSSafeReleaseNULL(min);
++	OSSafeReleaseNULL(max);
++	OSSafeReleaseNULL(value);
++	OSSafeReleaseNULL(brightness);
++	OSSafeReleaseNULL(params);
++}
++
++/* 0173: Dana 0130 lines 155-167 */
++static bool
++sweet_bl_number(OSObject *object, uint64_t *out)
++{
++	OSNumber *number = OSDynamicCast(OSNumber, object);
++	if (number == NULL) {
++		OSDictionary *dict = OSDynamicCast(OSDictionary, object);
++		number = dict != NULL ? OSDynamicCast(OSNumber, dict->getObject("value")) : NULL;
++	}
++	if (number == NULL) {
++		return false;
++	}
++	*out = number->unsigned64BitValue();
+ 	return true;
+ }
+ 
++/* 0173: Dana 0130 lines 170-214 */
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (fLogged < 12) {
++		/* Record the exact keys CoreBrightness/backboardd use on this build. */
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
++		if (it != NULL) {
++			while (OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject())) {
++				OSObject *v = dict->getObject(key);
++				uint64_t n = 0;
++				const bool numeric = sweet_bl_number(v, &n);
++				IOLog("SWEET BL: %s setProperties key %s %s %llu\n", name, key->getCStringNoCopy(),
++				    v ? v->getMetaClass()->getClassName() : "null", numeric ? n : 0);
++			}
++			it->release();
++		}
++		++fLogged;
++	}
++	OSDictionary *params = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"));
++	OSDictionary *source = params != NULL ? params : dict;
++	uint64_t value = 0;
++	if (sweet_bl_number(source->getObject("brightness"), &value)) {
++		if (value > SWEET_BL_SCALE) {
++			value = SWEET_BL_SCALE;
++		}
++		const uint32_t level = SWEET_BL_MIN + (uint32_t)((value * (SWEET_BL_MAX - SWEET_BL_MIN)) / SWEET_BL_SCALE);
++		request(level, (uint32_t)value);
++		return kIOReturnSuccess;
++	}
++	if (sweet_bl_number(source->getObject("BrightnessMilliNits"), &value)) {
++		if (value > SWEET_BL_PEAK_MNITS) {
++			value = SWEET_BL_PEAK_MNITS;
++		}
++		const uint32_t level = SWEET_BL_MIN + (uint32_t)((value * (SWEET_BL_MAX - SWEET_BL_MIN)) / SWEET_BL_PEAK_MNITS);
++		request(level, (uint32_t)((value * SWEET_BL_SCALE) / SWEET_BL_PEAK_MNITS));
++		return kIOReturnSuccess;
++	}
++	return kIOReturnUnsupported;
++}
++
++/* 0173: Dana 0130 lines 216-226. Coalesce: only the newest level is sent, from thread context. */
+ void
++AppleARMBacklight::request(uint32_t level, uint32_t value)
++{
++	IOLockLock(fLock);
++	fWanted = level;
++	fValue = value;
++	IOLockUnlock(fLock);
++	publish();
++	thread_call_enter(fCall);
++}
++
++/* 0173: Dana 0130 lines 228-244; gives up after 4 failed sends */
++void
++AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
++{
++	AppleARMBacklight *bl = (AppleARMBacklight *)owner;
++	/* 0173 review: fWanted, fSent, fFailures under fLock; sendLevel outside it (up to 50 ms) */
++	IOLockLock(bl->fLock);
++	const uint32_t level = bl->fWanted;
++	const bool skip = level == 0 || level == bl->fSent || bl->fFailures >= 4;
++	IOLockUnlock(bl->fLock);
++	if (skip) {
++		return;
++	}
++	const int error = bl->sendLevel(level);
++	IOLockLock(bl->fLock);
++	if (error) {
++		++bl->fFailures;
++	} else {
++		bl->fSent = level;
++	}
++	IOLockUnlock(bl->fLock);
++}
++
++/*
++ * 0173: Dana 0130 lines 246-294, register for register and value for value. Every write below
++ * is Dana's; the line in 0130 is given at each. One bounded wait: 50 ms in 50 us steps.
++ */
++int
++AppleARMBacklight::sendLevel(uint32_t level)
++{
++	volatile uint32_t *dsi = fDsi;
++	const uint32_t ctrl = dsi[DSI_REG_CTRL / 4];
++	if ((ctrl & 3) != 3) {
++		IOLog("SWEET BL: DSI0 left video mode (ctrl=%#x); level %u not sent\n", ctrl, level);
++		return ENODEV;
++	}
++	const uint32_t dma_ctrl = dsi[DSI_REG_DMA_CTRL / 4];
++	/* DCS long write: header {WC lsb, WC msb, data id 0x39, LAST|LONG}, then 0x51 hi lo, 0xff pad. (lines 256-260) */
++	const uint32_t words[2] = {
++		3u | (0x39u << 16) | (0xc0u << 24),
++		0x51u | ((level >> 8) << 8) | ((level & 0xff) << 16) | (0xffu << 24),
++	};
++	dsi[DSI_REG_CTRL / 4] = ctrl | (1u << 2);                       /* Dana 0130 line 261: command engine on */
++	dsi[DSI_REG_INT_CTRL / 4] = dsi[DSI_REG_INT_CTRL / 4] | 1u;    /* Dana 0130 line 262: W1C stale DMA done */
++	dsi[DSI_REG_TPG_CTRL / 4] = (1u << 1) | (1u << 2) | (3u << 16); /* Dana 0130 line 263 */
++	dsi[DSI_REG_TPG_DMA_DATA / 4] = words[0];                       /* Dana 0130 line 264 */
++	dsi[DSI_REG_TPG_DMA_DATA / 4] = words[1];                       /* Dana 0130 line 265 */
++	dsi[DSI_REG_DMA_CTRL / 4] = (dma_ctrl & ~((1u << 31) | (1u << 30))) | (1u << 26) | (1u << 28);   /* Dana 0130 line 266 */
++	dsi[DSI_REG_DMA_LENGTH / 4] = sizeof(words);                    /* Dana 0130 line 267 */
++	__asm__ volatile("dsb sy" ::: "memory");                        /* Dana 0130 line 268 */
++	dsi[DSI_REG_DMA_TRIGGER / 4] = 1;                               /* Dana 0130 line 269 */
++	unsigned us;
++	for (us = 0; us < 50000 && !(dsi[DSI_REG_INT_CTRL / 4] & 1u); us += 50) {   /* Dana 0130 lines 271-273: bounded, 50 ms */
++		IODelay(50);
++	}
++	const bool done = (dsi[DSI_REG_INT_CTRL / 4] & 1u) != 0;
++	const uint32_t ack = dsi[DSI_REG_ACK_ERR / 4], timeout = dsi[DSI_REG_TIMEOUT_STATUS / 4];
++	if (done) {
++		dsi[DSI_REG_INT_CTRL / 4] = dsi[DSI_REG_INT_CTRL / 4] | 1u; /* Dana 0130 line 277: W1C done */
++	}
++	dsi[DSI_REG_TPG_CTRL / 4] = 0;                                  /* Dana 0130 line 279 */
++	dsi[DSI_REG_TPG_FIFO_RESET / 4] = 1;                            /* Dana 0130 line 280 */
++	IODelay(1);                                                     /* Dana 0130 line 281 */
++	dsi[DSI_REG_TPG_FIFO_RESET / 4] = 0;                            /* Dana 0130 line 282 */
++	dsi[DSI_REG_DMA_CTRL / 4] = dma_ctrl;                           /* Dana 0130 line 283: restored */
++	if (!(ctrl & (1u << 2))) {
++		dsi[DSI_REG_CTRL / 4] = dsi[DSI_REG_CTRL / 4] & ~(1u << 2); /* Dana 0130 line 285: command engine back off */
++	}
++	static unsigned sent_logs = 0;
++	if (!done || sent_logs < 16) {
++		++sent_logs;
++		IOLog("SWEET BL: DCS 0x51 level %u %s after %u us ack_err=%#x timeout=%#x\n",
++		    level, done ? "sent" : "NOT acknowledged", us, ack, timeout);
++	}
++	return done ? 0 : ETIMEDOUT;
++}
++
++void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+@@ -1308,6 +1649,7 @@
+ 
+ struct SweetCopyJob {
+ 	uintptr_t srcRows;              /* source: start of its first row */
++	uintptr_t srcEnd;               /* 0172: first byte past the source surface's memory; 0 none known */
+ 	uintptr_t dst;                  /* panel: first byte written */
+ 	uint32_t  srcColumn;            /* bytes into a source row the copy begins at */
+ 	uint32_t  srcRowBytes, dstRowBytes;
+@@ -1399,7 +1741,31 @@
+ 		d[1] = sweet_fb_avg(p, q);
+ 		d[2] = q;
+ 		d += 3;
++	}
++}
++
++/*
++ * 0172 (review): push source rows [sy0, sy1) of a scaled copy out of the caches, ending at the
++ * last byte the copy reads (srcColumn + scaleSrcW * 4 into row sy1 - 1), not a whole stride past
++ * it, and never past srcEnd. Before 0172 the span was (sy1 - sy0) full strides: with the 828 crop
++ * (rows 0..1791 of 1792, 3328 B a row, exactly 364 pages) that ran past the end of the surface.
++ * Every byte the copy reads is still in the span, so the pixels copied are unchanged (750 too).
++ */
++static inline void
++sweet_fb_flush_rows(const SweetCopyJob *job, uint32_t sy0, uint32_t sy1)
++{
++	if (sy1 <= sy0) {
++		return;
++	}
++	uintptr_t start = job->srcRows + (uint64_t)sy0 * job->srcRowBytes;
++	uintptr_t end = job->srcRows + (uint64_t)(sy1 - 1) * job->srcRowBytes + job->srcColumn +
++	    (uint64_t)job->scaleSrcW * 4;
++	if (job->srcEnd != 0 && end > job->srcEnd) {
++		end = job->srcEnd;
+ 	}
++	if (end > start) {
++		redwood_gpu_to_memory((void *)start, (uint64_t)(end - start));
++	}
+ }
+ 
+ static void
+@@ -1428,13 +1794,14 @@
+ 			uint32_t sy0 = sweet_fb_centre(y0, job->scaleSrcH, job->scaleDstH, &fy);
+ 			uint32_t syl = sweet_fb_centre(y1 - 1, job->scaleSrcH, job->scaleDstH, &fy);
+ 			uint32_t sy1 = (syl + 1 < job->scaleSrcH ? syl + 1 : job->scaleSrcH - 1) + 1;
+-			redwood_gpu_to_memory((void *)(job->srcRows + (uint64_t)sy0 * job->srcRowBytes),
+-			    (uint64_t)(sy1 - sy0) * job->srcRowBytes);
++			sweet_fb_flush_rows(job, sy0, sy1);     /* 0172 */
+ 		} else if (job->scale) {
+ 			uint32_t sy0 = (uint32_t)((uint64_t)y0 * job->scaleSrcH / job->scaleDstH);
+ 			uint32_t sy1 = (uint32_t)((uint64_t)y1 * job->scaleSrcH / job->scaleDstH) + 1;
+-			redwood_gpu_to_memory((void *)(job->srcRows + (uint64_t)sy0 * job->srcRowBytes),
+-			    (uint64_t)(sy1 - sy0) * job->srcRowBytes);
++			if (sy1 > job->scaleSrcH) {
++				sy1 = job->scaleSrcH;           /* 0172: no row past the crop (828: past the surface) */
++			}
++			sweet_fb_flush_rows(job, sy0, sy1);     /* 0172 */
+ 		} else {
+ 			redwood_gpu_to_memory((void *)src, (uint64_t)(y1 - y0) * job->srcRowBytes);
+ 		}
+@@ -2286,7 +2653,7 @@
+ 			dx = dy = 0;
+ 		}
+ 		if (fScale) {
+-			/* 0129: source crop 15,12 720x1600 -> panel 1080x2400, nearest for now */
++			/* 0129/0172: source crop fSrcX,fSrcY fSrcW x fSrcH (start()) -> panel fWidth x fHeight */
+ 			int32_t x0 = sx, y0 = sy, x1 = sx + sw, y1 = sy + sh;
+ 			if (x0 < (int32_t)fSrcX) x0 = fSrcX;
+ 			if (y0 < (int32_t)fSrcY) y0 = fSrcY;
+@@ -2311,6 +2678,14 @@
+ 			if (x1 > x0 && y1 > y0 && pdw > 0 && pdh > 0) {
+ 				SweetCopyJob job;
+ 				job.srcRows = src + s->offset + (uint64_t)y0 * s->bytesPerRow + (uint64_t)x0 * 4;
++				/* 0172: allocSize already counts from the mapping's start (offset included, SweetSurface.cpp) */
++				{
++					uint64_t limit = s->allocSize;
++					if (s->memory != NULL && s->memory->getLength() < limit) {
++						limit = s->memory->getLength();
++					}
++					job.srcEnd = limit != 0 ? src + limit : 0;
++				}
+ 				job.srcColumn = 0;
+ 				job.dst = draw + (uint64_t)pdy * fRowBytes + (uint64_t)pdx * 4;     /* 0170: back buffer when flipping */
+ 				job.srcRowBytes = s->bytesPerRow;
+@@ -2401,6 +2776,7 @@
+ 		if (src != 0 && bpe == 4) {
+ 			SweetCopyJob job;
+ 			job.srcRows = src + s->offset + (uint64_t)sy * s->bytesPerRow;
++			job.srcEnd = 0;         /* 0172: read only by the scaled flush */
+ 			job.srcColumn = (uint32_t)sx * 4;
+ 			job.dst = draw + (uint64_t)dy * fRowBytes + (uint64_t)dx * 4;       /* 0170: the buffer on screen */
+ 			job.srcRowBytes = s->bytesPerRow;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 7c4da20..952e8fe 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -372,6 +372,7 @@ private:
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fScale;                    /* 0129: 750x1624 frame scaled to the panel */
++	bool fScale828;                 /* 0172: 828x1792 frame, crop 11,0 806x1792, scaled to the panel */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -469,11 +470,19 @@ SweetHIDTouch::start(IOService *provider)
+ 		}
+ 		disp->release();
+ 	}
+-	fScale = canvas[0] == 750 && canvas[1] == 1624 && !native;
+-	fLogicalW = fScale ? 750 : (native ? 1080 : 1125);
+-	fLogicalH = fScale ? 1624 : (native ? 2400 : 2436);
+-	fOffX = fScale ? 0 : (fLogicalW - 1080) / 2;
+-	fOffY = fScale ? 0 : (fLogicalH - 2400) / 2;
++	/*
++	 * 0172: chosen exactly as AppleCLCD::start chooses (SweetFramebuffer.cpp 0158/0172): boot-arg
++	 * sweetfb_scale=3 or ADT canvas 828x1792 -> 828x1792, checked first; =2 or canvas 750x1624 ->
++	 * 750x1624; =1 neither; never with sweetfb_native.
++	 */
++	int scaleArg = 0;
++	PE_parse_boot_argn("sweetfb_scale", &scaleArg, sizeof(scaleArg));
++	fScale828 = !native && (scaleArg == 3 || (scaleArg == 0 && canvas[0] == 828 && canvas[1] == 1792));
++	fScale = !native && !fScale828 && (scaleArg == 2 || (scaleArg == 0 && canvas[0] == 750 && canvas[1] == 1624));
++	fLogicalW = fScale828 ? 828 : fScale ? 750 : (native ? 1080 : 1125);
++	fLogicalH = fScale828 ? 1792 : fScale ? 1624 : (native ? 2400 : 2436);
++	fOffX = (fScale || fScale828) ? 0 : (fLogicalW - 1080) / 2;
++	fOffY = (fScale || fScale828) ? 0 : (fLogicalH - 2400) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -500,9 +509,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = fScale ? (IOFixed)(((int64_t)(15 + x * 720 / 1080) << 16) / fLogicalW)
++	/* 0172: 828: the inverse of the framebuffer's crop 11,0 806x1792 -> 1080x2400 */
++	IOFixed nx = fScale828 ? (IOFixed)(((int64_t)(11 + x * 806 / 1080) << 16) / fLogicalW)
++	    : fScale ? (IOFixed)(((int64_t)(15 + x * 720 / 1080) << 16) / fLogicalW)
+ 	    : (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = fScale ? (IOFixed)(((int64_t)(12 + y * 1600 / 2400) << 16) / fLogicalH)
++	IOFixed ny = fScale828 ? (IOFixed)(((int64_t)(y * 1792 / 2400) << 16) / fLogicalH)
++	    : fScale ? (IOFixed)(((int64_t)(12 + y * 1600 / 2400) << 16) / fLogicalH)
+ 	    : (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
