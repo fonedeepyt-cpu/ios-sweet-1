@@ -1,0 +1,76 @@
+From: HakiOS
+Subject: [PATCH 0179] xnu 0179: sweetgpu_share=1: share 1-byte surfaces in 64-byte rows and one-row surfaces with the GPU
+
+What (boot-arg sweetgpu_share=1, default off): RedwoodGPU surfaceBuffer rule 0099 also hands the GPU
+- surfaces of 1-byte elements whose rows are a multiple of 64 bytes (A6xx pitch alignment for a 1-byte
+  pixel is 64 bytes, as for a 4-byte one), and
+- one-row surfaces of 4-byte elements (not wrapped client memory) whatever their row length, described
+  to userland with the row rounded up to 64 bytes: no second row is ever read, and the rounded row stays
+  inside the surface's page-rounded allocation (checked).
+2-byte (LA08) and 8-byte elements stay refused (LA08 was in 0099's GPU stop; 8-byte pixels need 128-byte
+rows). The first 16 surfaces shared this way are logged: "SWEET GPU: surface N of <maker> (...) shared
+(sweetgpu_share=1), rows R".
+
+Why (0190, kernel 0177 logs): the only surfaces refused in a whole boot were CollectionsPoster's 1x1 BGRA
+(bpr 16; the default wallpaper poster, wallpaper black) and AegirPoster's 750x1624 'A008' (bpe 1, bpr 768),
+63 refusals with 63 AegirPoster aborts. Under redwoodmetal a refused surface is not drawn (no eagl copy).
+
+Test: wallpaper visible (user); AegirPoster aborts gone or changed; "shared (sweetgpu_share=1)" lines;
+no GPU stop (SWEET FREEZE / fence progress), metaltest 24/24.
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 5ad61db..0ee6c97 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1563,7 +1563,41 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	 * every 4096th refusal counted. 0189u: the first 16 refusals were all one 1x1 surface of
+ 	 * CollectionsPoster asked for every frame, which hid every other refused surface.
+ 	 */
+-	if (!s->gpuPool && (s->bytesPerElement != 4 || s->planeCount > 1 || (s->bytesPerRow & 63) != 0)) {
++	/*
++	 * 0179: boot-arg sweetgpu_share=1 (default off) shares two more kinds, each because the GPU
++	 * reads them correctly as they are: 1-byte elements in 64-byte rows (AegirPoster's 750x1624
++	 * 'A008' mask, bpr 768, refused 63 times in 0190 with 63 AegirPoster aborts; A6xx pitch
++	 * alignment for a 1-byte pixel is 64 bytes, as for 4), and one-row 4-byte surfaces whatever
++	 * their row length (CollectionsPoster's 1x1 BGRA, bpr 16: the wallpaper), described with the
++	 * row rounded up to 64 bytes since no second row is ever read. 2-byte (LA08) and 8-byte
++	 * elements stay refused: LA08 is in the GPU stop above, 8-byte pixels need 128-byte rows.
++	 */
++	static int share = -1;
++	if (share < 0) {
++		int v = 0;
++		share = (PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) && v != 0) ? 1 : 0;
++	}
++	uint32_t rowBytes = s->bytesPerRow;
++	bool shareable = s->gpuPool ||
++	    (s->planeCount <= 1 && s->bytesPerElement == 4 && (s->bytesPerRow & 63) == 0);
++	if (!shareable && share == 1 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1) {
++		if (s->bytesPerElement == 1 && (s->bytesPerRow & 63) == 0) {
++			shareable = true;
++		} else if (s->bytesPerElement == 4 && s->height == 1 && !s->wrapped &&
++		    (uint64_t)s->offset + ((s->bytesPerRow + 63u) & ~63u) <= round_page_64(s->allocSize)) {
++			rowBytes = (s->bytesPerRow + 63u) & ~63u;
++			shareable = true;
++		}
++		if (shareable) {
++			static uint32_t told;
++			if (told++ < 16) {
++				IOLog("SWEET GPU: surface %u of %s (%ux%u fmt %#x bpe %u bpr %u) shared (sweetgpu_share=1), rows %u\n",
++				    s->id, s->creator[0] ? s->creator : "?", s->width, s->height, s->pixelFormat,
++				    s->bytesPerElement, s->bytesPerRow, rowBytes);
++			}
++		}
++	}
++	if (!shareable) {
+ 		static volatile SInt32 refused, logged;
+ 		static uint32_t logged_ids[128];
+ 		uint32_t n = (uint32_t)OSIncrementAtomic(&refused) + 1;
+@@ -1609,7 +1643,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	}
+ 	request->size = size;
+ 	request->offset = s->offset + s->wrapDelta;
+-	request->rowBytes = s->bytesPerRow;
++	request->rowBytes = rowBytes;   /* 0179: s->bytesPerRow, or rounded up for a one-row surface */
+ 	request->width = s->width;
+ 	request->height = s->height;
+ 	request->pixelFormat = s->pixelFormat;

@@ -45,3 +45,10 @@ Candidate overlap with the unaligned-row rule above (glyph masks); not shown.
 
 ## Boot-args budget
 Full line is ~605 of 607 usable chars (`BOOT_LINE_LENGTH` 608). New flags need others removed.
+
+## 0190 (kernel 0177 refusal log, whole boot, no user input)
+Refused surfaces: only CollectionsPoster 1x1 BGRA bpr 16 and AegirPoster 750x1624 'A008' bpe 1 bpr 768
+(one per AegirPoster run, 63 runs, 63 aborts: the refusal is the likely abort cause). No glyph (LA08) or
+SpringBoard surface is refused, so the line pattern on glyphs/rounded edges is NOT this rule.
+Fix: xnu 0179 `sweetgpu_share=1` (1-byte elements in 64-byte rows; one-row surfaces with the row
+reported rounded to 64). The userland shadow spec (SPEC_SURFACE_SHADOW) is parked: not needed for these two.
