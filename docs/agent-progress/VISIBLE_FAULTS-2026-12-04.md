@@ -63,3 +63,10 @@ reported rounded to 64). The userland shadow spec (SPEC_SURFACE_SHADOW) is parke
 - Native (0192n) never left the verbose screen: present starvation with `sweetmetal_async=1` (TEST_LOG).
   Kernel fix candidate (SweetFramebuffer vsync): when the newest swap is not drawn, keep presenting the
   last drawn one instead of dropping it. 0192m = native without `sweetmetal_async` tests the inference.
+
+## iPhone Storage: cause found (0193y chord dump, real device)
+Settings' main thread waits forever in a mach_msg made by the FairPlay sync plug-in
+`/System/Library/SyncBundles/AirFair.syncBundle` (its init, loaded by AirTraffic's ATClientController
+for STStorageMediaMonitor). FairPlay is DRM and out of scope (not analysed). Fix (root, 0194): both
+AirFair*.syncBundle moved to `/System/Library/SyncBundles-disabled-sweet/` (iTunes purchase sync only).
+Undo: move them back. Lines: `gpu_cleanall=1` did not change them -> drawing fault, not cache.
