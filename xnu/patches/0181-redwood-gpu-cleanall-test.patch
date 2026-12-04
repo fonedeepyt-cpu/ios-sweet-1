@@ -1,0 +1,53 @@
+From: HakiOS
+Subject: [PATCH 0181] redwood gpu: gpu_cleanall=1 test flag, whole-surface cache push at every submission
+
+What: boot-arg gpu_cleanall=1 (default 0, slow, a test) makes toMemoryWritten() push every surface a
+submission names out of the CPU cache whole, every time, instead of only pages whose pmap modified
+bit is set.
+
+Why: 0192x (828x1792 canvas) drew the Collections wallpaper with black horizontal bands holding a few
+correctly coloured lines, and an app switcher card showed another surface's old content (user photos).
+That looks like CPU cache lines the GPU never saw, or dirty lines written back over GPU output. If
+the bands and the dashed rounded-rect edges go away with the flag, the hole is in the written-pages
+policy; if not, it is in the drawing.
+
+How to see it: "RedwoodGPU: every surface pushed out of the cache whole at every submission
+(gpu_cleanall)" once; frame rate drops (expected).
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index f0a8313..a79697d 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1722,6 +1722,15 @@ RedwoodGPUUserClient::gemInfo(struct msm_gem_info * request)
+  */
+ static TUNABLE(uint32_t, gGPUPageList, "gpu_pagelist", 0);
+ 
++/*
++ * 0181: boot-arg gpu_cleanall=1 (a test, slow): every surface a submission names is pushed out of
++ * the cache whole, every time, instead of only the pages written since the last time (pmap modified
++ * bit). For telling a cache-coherency hole from a drawing fault: 0192x showed the Collections
++ * wallpaper with black horizontal bands and a few right-coloured lines in them, and stale content
++ * of another surface inside an app switcher card.
++ */
++static TUNABLE(uint32_t, gGPUCleanAll, "gpu_cleanall", 0);
++
+ /*
+  * (ios-sailfish 0182) Push out of the cache only the pages the processor has written since the
+  * last time: the pmap's modified bit is set by the first write through a user mapping after
+@@ -1736,6 +1745,16 @@ toMemoryWritten(struct gpu_buffer * b)
+ 	/* a surface is a new buffer every time a program takes it again (each frame): its own flag */
+ 	bool * whole = b->surface != NULL ? &b->surface->cleanOnce : &b->whole;
+ 
++	if (gGPUCleanAll != 0 && b->surface != NULL) {
++		static bool told;
++
++		if (!told) {
++			told = true;
++			IOLog("RedwoodGPU: every surface pushed out of the cache whole at every submission (gpu_cleanall)\n");
++		}
++		*whole = false;
++	}
++
+ 	if (!*whole) {
+ 		/* 0139: the first time, every page is pushed out (see below): how many such buffers and how big */
+ 		gGPUStat.wholeCleans++;
