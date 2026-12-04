@@ -1,0 +1,135 @@
+From: HakiOS
+Subject: [PATCH 0178] xnu 0178: sweetoslog=<names>: OS_ACTIVITY_DT_MODE=YES for those programs, their stderr teed
+
+What: boot-arg sweetoslog (comma list of executable file names, default empty = off). At exec
+(exec_extract_strings, next to 0153's CA_FORCE_TIMER) a program whose file name is in the list gets
+OS_ACTIVITY_DT_MODE=YES in its environment; libsystem_trace (string present in dsc 20H392) then also
+writes each os_log message to stderr, as under Xcode. The 0048 /dev/null tee (bsd/dev/mem.c) tees these
+names as well as sweetnull's, so the messages reach the persistent log as "|name| ...".
+
+Why: Settings > iPhone Storage hangs and Files shows no "On My iPhone" (LocalStorageFileProvider never
+runs) with no kernel-side trace; the programs involved log through os_log only.
+
+How to see it: "SWEET OSLOG: OS_ACTIVITY_DT_MODE=YES for /path", then "|Preferences| ..." lines.
+Risk: more stderr writes from the listed programs only; the ring is 4 MiB, list few programs.
+---
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 291a546..8e63e73 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -163,20 +163,13 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+  * "|name| text". sweetnull=- turns it off.
+  */
+ static char sweet_null_names[128];
++static char sweet_oslog_names[96];     /* 0178: boot-arg sweetoslog, teed as well */
+ static int sweet_null_parsed;
+ 
+ static bool
+-sweet_null_tee(char *name, size_t len)
++sweet_null_listed(const char *list, const char *name, size_t n)
+ {
+-	if (!sweet_null_parsed) {
+-		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
+-		}
+-		sweet_null_parsed = 1;
+-	}
+-	proc_selfname(name, (int)len);
+-	size_t n = strlen(name);
+-	for (const char *t = sweet_null_names; *t;) {
++	for (const char *t = list; *t;) {
+ 		const char *end = strchr(t, ',');
+ 		size_t tl = end ? (size_t)(end - t) : strlen(t);
+ 		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
+@@ -189,6 +182,24 @@ sweet_null_tee(char *name, size_t len)
+ 	}
+ 	return false;
+ }
++
++static bool
++sweet_null_tee(char *name, size_t len)
++{
++	if (!sweet_null_parsed) {
++		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
++			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++		}
++		/* 0178: the programs given OS_ACTIVITY_DT_MODE (kern_exec.c) write os_log to stderr */
++		if (!PE_parse_boot_argn("sweetoslog", sweet_oslog_names, sizeof(sweet_oslog_names))) {
++			sweet_oslog_names[0] = '\0';
++		}
++		sweet_null_parsed = 1;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	return sweet_null_listed(sweet_null_names, name, n) || sweet_null_listed(sweet_oslog_names, name, n);
++}
+ #endif
+ 
+ int
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 59ead4e..8007d7f 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5777,6 +5777,62 @@ exec_extract_strings(struct image_params *imgp)
+ 		}
+ 	}
+ 
++	/*
++	 * 0178: boot-arg sweetoslog=<name,name> adds OS_ACTIVITY_DT_MODE=YES to the environment of
++	 * every program whose file name is in the list (as Xcode does). libsystem_trace then also
++	 * writes each os_log message to stderr, and the /dev/null tee of 0048 (bsd/dev/mem.c, which
++	 * tees these names too) puts it into the persistent log as "|name| ...". Default off. Why:
++	 * Settings' iPhone Storage hang and Files without "On My iPhone" leave no kernel-side trace.
++	 */
++	{
++		static char sweet_oslog[96];
++		static int sweet_oslog_parsed;
++		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *base;
++		size_t plen, blen;
++		int match = 0;
++
++		if (!sweet_oslog_parsed) {
++			if (!PE_parse_boot_argn("sweetoslog", sweet_oslog, sizeof(sweet_oslog))) {
++				sweet_oslog[0] = '\0';
++			}
++			sweet_oslog_parsed = 1;
++		}
++		plen = strnlen(path, MAXPATHLEN);
++		base = path + plen;
++		while (base > path && base[-1] != '/') {
++			base--;
++		}
++		blen = (size_t)(path + plen - base);
++		for (const char *t = sweet_oslog; *t != '\0' && blen > 0;) {
++			const char *end = strchr(t, ',');
++			size_t tl = end ? (size_t)(end - t) : strlen(t);
++			if (tl == blen && strncmp(t, base, blen) == 0) {
++				match = 1;
++				break;
++			}
++			if (end == NULL) {
++				break;
++			}
++			t = end + 1;
++		}
++		if (match) {
++			const char *setting = "OS_ACTIVITY_DT_MODE=YES";
++
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++			printf("SWEET OSLOG: OS_ACTIVITY_DT_MODE=YES for %s\n", path);
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

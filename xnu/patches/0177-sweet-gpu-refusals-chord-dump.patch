@@ -1,0 +1,140 @@
+From: HakiOS
+Subject: [PATCH 0177] xnu 0177: diagnostics: refused GPU surfaces once per surface with their maker, Vol+/Vol- thread dump
+
+What (logging only, no behaviour change):
+- RedwoodGPU surfaceBuffer (rule 0099): a surface refused to the GPU (rows not a multiple of 64 bytes,
+  or not one 4-byte plane) is logged once per surface for the first 128 surfaces, naming the caller and
+  the process that made it ("SWEET GPU: <caller> surface N of <maker> (...) not shared, no copy under
+  Metal; refusal n"), and every 4096th refusal is counted. Before: the first 16 refusals, which in 0189u
+  were all CollectionsPoster's 1x1 surface (asked for every frame), so every other refused surface was
+  hidden.
+- SweetSurface: creator[17] = proc_selfname() at allocation (logs only).
+- SweetHIDButtons: the Vol+ Vol- chord, besides the 0141 screenshot, calls sweet_freeze_dump() (FRZ lines
+  for sweetfreeze_names), at most 4 times a boot ("SWEET FREEZE: Vol+ Vol- chord, dump n"). Settings >
+  iPhone Storage hangs while a spinner keeps frames coming, which the no-frame freeze probe never sees.
+- AppleARMBacklight (0175): "no non-zero brightness key" logged for the first 4 and then every 64th
+  (185 lines in one 0189u boot).
+
+How to see it: grep "not shared, no copy under Metal", "SWEET FREEZE: Vol+ Vol- chord", "FRZ Preferences".
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1557,15 +1557,41 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	 * The first try shared everything contiguous (text masks LA08 with 640- and
+ 	 * 480-byte rows among them) and the GPU stopped after a minute. A surface
+ 	 * refused here is filled into a texture by eagl and read back (a copy).
++	 * Under Metal (redwoodmetal) nothing copies it: the texture is nil and the layer is not drawn.
++	 *
++	 * 0177: logged once per surface (the first 128 surfaces), naming the process that made it, and
++	 * every 4096th refusal counted. 0189u: the first 16 refusals were all one 1x1 surface of
++	 * CollectionsPoster asked for every frame, which hid every other refused surface.
+ 	 */
+ 	if (!s->gpuPool && (s->bytesPerElement != 4 || s->planeCount > 1 || (s->bytesPerRow & 63) != 0)) {
+-		static uint32_t refused;
+-		if (refused++ < 16) {
+-			char name[32];
+-			proc_selfname(name, sizeof(name));
+-			IOLog("SWEET GPU: %s surface %u (%ux%u fmt %#x bpe %u bpr %u planes %u) not shared: copied\n",
+-			    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-			    s->bytesPerRow, s->planeCount);
++		static volatile SInt32 refused, logged;
++		static uint32_t logged_ids[128];
++		uint32_t n = (uint32_t)OSIncrementAtomic(&refused) + 1;
++		uint32_t known = (uint32_t)logged;   /* read once: callers run without gpuLock */
++		if (known > 128) {
++			known = 128;
++		}
++		bool seen = false;
++		for (uint32_t i = 0; i < known; i++) {
++			if (logged_ids[i] == s->id) {
++				seen = true;
++				break;
++			}
++		}
++		if (!seen) {
++			uint32_t slot = (uint32_t)OSIncrementAtomic(&logged);
++			if (slot < 128) {
++				char name[32];
++				logged_ids[slot] = s->id;
++				proc_selfname(name, sizeof(name));
++				IOLog("SWEET GPU: %s surface %u of %s (%ux%u fmt %#x bpe %u bpr %u planes %u) not shared, "
++				    "no copy under Metal; refusal %u\n",
++				    name, s->id, s->creator[0] ? s->creator : "?", s->width, s->height, s->pixelFormat,
++				    s->bytesPerElement, s->bytesPerRow, s->planeCount, n);
++			}
++		}
++		if ((n & 4095) == 0) {
++			IOLog("SWEET GPU: %u surface refusals so far\n", n);
+ 		}
+ 		s->release();
+ 		return kIOReturnUnsupported;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1183,7 +1183,11 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 			requestFraction(value, SWEET_BL_SCALE);
+ 			return kIOReturnSuccess;
+ 		}
+-		IOLog("SWEET BL: no non-zero brightness key; level kept\n");
++		/* 0177: 185 of these in one 0189u boot; the first 4, then every 64th */
++		static uint32_t kept;
++		if (kept++ < 4 || (kept & 63) == 0) {
++			IOLog("SWEET BL: no non-zero brightness key; level kept (%u)\n", kept);
++		}
+ 		return kIOReturnSuccess;
+ 	}
+ 	return kIOReturnUnsupported;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -468,6 +468,7 @@ sweet_surface_alloc(void)
+ 		return NULL;
+ 	}
+ 	bzero(s->state->getBytesNoCopy(), page_size);
++	proc_selfname(s->creator, sizeof(s->creator));   /* 0177: named in RedwoodGPU's refusal lines */
+ 	return s;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -47,8 +47,9 @@ public:
+ 	bool                      gpuPool;      /* memory is a slot of the GPU pool at poolPhys (write-combined) */
+ 	uint64_t                  poolPhys;
+ 	bool                      cleanOnce;    /* RedwoodGPU: pushed out of the cache whole once (then written pages only) */
++	char                      creator[17];  /* 0177: proc_selfname() of the maker, MAXCOMLEN + 1 (logs only) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { drawn = 0; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; gpuPool = false; poolPhys = 0; cleanOnce = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { drawn = 0; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; gpuPool = false; poolPhys = 0; cleanOnce = false; creator[0] = 0; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -32,6 +32,7 @@
+ 
+ extern "C" uint64_t mach_absolute_time(void);
+ extern "C" void sweet_fb_shot_request(const char *why);   /* 0141, SweetFramebuffer.cpp */
++extern "C" void sweet_freeze_dump(const char *why);       /* 0114, bsd/dev/sweet_sample.c */
+ 
+ /* One open client: the user client and its event callback. */
+ class IOHIDEventServiceClient : public OSObject {
+@@ -419,6 +420,16 @@ SweetHIDButtons::key(UInt32 usage, bool down)
+ 		}
+ 		if (down && fVolUp && fVolDown) {
+ 			sweet_fb_shot_request("volboth");
++			/*
++			 * 0177: and dumps every thread of sweetfreeze_names (FRZ lines), at most 4 times a
++			 * boot: a program can hang while the screen still changes (a spinner), which the
++			 * no-frame freeze probe never sees. Called from the key poll thread (sweet_keys.c).
++			 */
++			static uint32_t chord_dumps;
++			if (chord_dumps++ < 4) {
++				IOLog("SWEET FREEZE: Vol+ Vol- chord, dump %u\n", chord_dumps);
++				sweet_freeze_dump("Vol+ Vol- chord");
++			}
+ 		}
+ 	}
+ 

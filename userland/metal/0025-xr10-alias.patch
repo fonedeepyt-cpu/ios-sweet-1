@@ -1,0 +1,168 @@
+Subject: metal 0025: extended-range (XR10) formats under a same-size stand-in (boot-arg sweetmetal_xr=1)
+
+QuartzCore's -[CAMetalLayer setPixelFormat:] raises CAMetalLayerInvalid "unsupported extended
+range format" when the device answers NO to -supportsExtendedXR10Formats; AegirPoster (the
+wallpaper poster) crash-looped on it (0186r, 0188a: 63 crashes a boot). With sweetmetal_xr=1 the
+device answers YES and formats 550-555 are served as BGRA8Unorm(_sRGB) (550/551/554/555: the
+kernel makes those surfaces as BGRA) or RGBA16Float (552/553: 'w40a', 8 bytes a pixel). Writer and
+reader both go through this driver, so colours survive; values above 1.0 clip. Textures still
+report the format they were asked for. Default off: the old refusal.
+
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -1504,7 +1504,43 @@
+  *
+  * Said once per process. A library without rwa_flush cannot submit without waiting, so it
+  * keeps the old path whatever the boot-arg says.
++ */
++/*
++ * metal 0025: boot-arg sweetmetal_xr=1. QuartzCore's -[CAMetalLayer setPixelFormat:] raises
++ * CAMetalLayerInvalid "unsupported extended range format" for an XR10 format when the device
++ * answers NO to -supportsExtendedXR10Formats (AegirPoster, the wallpaper, crash-looped on it).
++ * With the flag the device answers YES and serves 550-555 under a same-size stand-in
++ * (rwd_xr_alias_format). Said once per process.
+  */
++#define RW_XR_KEY "sweetmetal_xr="
++
++static bool
++rw_xr_alias(void)
++{
++	static dispatch_once_t once;
++	static bool enabled;
++
++	dispatch_once(&once, ^{
++		char args[1024] = "";
++		size_t size = sizeof(args) - 1;
++		const char *at = NULL;
++
++		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++			for (at = args; (at = strstr(at, RW_XR_KEY)) != NULL; at += strlen(RW_XR_KEY)) {
++				if (at == args || at[-1] == ' ') {
++					break;
++				}
++			}
++		}
++		enabled = at != NULL && at[strlen(RW_XR_KEY)] == '1';
++		rwd_xr_alias = enabled ? 1 : 0;
++		if (enabled) {
++			rw_print("XR formats: served as BGRA8 / RGBA16Float (sweetmetal_xr=1)\n");
++		}
++	});
++	return enabled;
++}
++
+ #define RW_COMMITWAIT_KEY "sweetmetal_commitwait="
+ 
+ static bool
+@@ -2951,6 +2987,9 @@
+ 		    [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+ 		unsigned format = attachment != nil ? (unsigned)[attachment pixelFormat] : 0;
+ 
++		if (rw_xr_alias()) {
++			format = rwd_xr_alias_format(format);   /* metal 0025 */
++		}
+ 		shape.color_format[i] = format;
+ 		if (format != 0) {
+ 			shape.color_count = i + 1;
+@@ -3313,8 +3352,13 @@
+ 		.sample_count = (unsigned)[descriptor sampleCount],
+ 		.usage = (unsigned)[descriptor usage],
+ 	};
++	/* metal 0025: the library makes the stand-in format; the texture still reports the asked one */
++	struct rwa_texture_shape lib_shape = shape;
++	if (rw_xr_alias()) {
++		lib_shape.pixel_format = rwd_xr_alias_format(shape.pixel_format);
++	}
+ 	rw_lib_lock();
+-	struct rwa_texture *texture = mesa.texture_create(_mesa, &shape, why, sizeof(why));
++	struct rwa_texture *texture = mesa.texture_create(_mesa, &lib_shape, why, sizeof(why));
+ 	rw_lib_unlock();
+ 
+ 	if (texture == NULL) {
+@@ -3853,6 +3897,7 @@
+  * class (docs/metal.md 10.1's trap).
+  */
+ - (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
++- (BOOL)supportsExtendedXR10Formats { return rw_xr_alias(); }   /* metal 0025 */
+ - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
+ 			     pixelFormat:(NSUInteger)format
+ 			     sampleCount:(NSUInteger)samples
+@@ -3925,6 +3970,7 @@
+ 		return nil;
+ 	}
+ 	memset(&shape, 0, sizeof(shape));
++	(void)rw_xr_alias();   /* metal 0025: sets rwd_xr_alias before the import reads it */
+ 	shape.pixel_format = (unsigned)[d pixelFormat];
+ 	shape.type = (unsigned)[d textureType];
+ 	shape.width = (unsigned)[d width];
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -396,11 +396,38 @@
+ 	{ 554, 'w30r', 4, 1, "a ten-bit XR format" },
+ 	{ 555, 'w30r', 4, 1, "a ten-bit XR format" },
+ };
++
++int rwd_xr_alias;
++
++unsigned
++rwd_xr_alias_format(unsigned metal_pixel_format)
++{
++	if (!rwd_xr_alias) {
++		return metal_pixel_format;
++	}
++	switch (metal_pixel_format) {
++	case 550: case 554: return 80;    /* MTLPixelFormatBGRA8Unorm */
++	case 551: case 555: return 81;    /* MTLPixelFormatBGRA8Unorm_sRGB */
++	case 552: case 553: return 115;   /* MTLPixelFormatRGBA16Float, same 8 bytes as 'w40a' */
++	default: return metal_pixel_format;
++	}
++}
+ 
+ int
+ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *bytes_per_pixel,
+ 		    char *why, size_t why_size)
+ {
++	if (rwd_xr_alias && metal_pixel_format >= 550 && metal_pixel_format <= 555) {
++		/* metal 0025: the surface as the kernel really made it (SweetSurface.cpp) */
++		const int wide = metal_pixel_format == 552 || metal_pixel_format == 553;
++		if (fourcc != NULL) {
++			*fourcc = wide ? 'w40a' : 'BGRA';
++		}
++		if (bytes_per_pixel != NULL) {
++			*bytes_per_pixel = wide ? 8 : 4;
++		}
++		return 0;
++	}
+ 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
+ 		const struct rwd_format *f = &rwd_formats[i];
+ 
+@@ -625,7 +652,10 @@
+ 	 * per user client -- and then there would be two owners of one surface and only one
+ 	 * release.
+ 	 */
+-	texture = import(mesa_device, want, (int)id, surface.offset, surface.rowBytes, why,
++	/* metal 0025: the library is given the stand-in format (a no-op without sweetmetal_xr=1) */
++	struct rwd_texture_shape lib_shape = *want;
++	lib_shape.pixel_format = rwd_xr_alias_format(want->pixel_format);
++	texture = import(mesa_device, &lib_shape, (int)id, surface.offset, surface.rowBytes, why,
+ 	    why_size);
+ 	if (texture == NULL) {
+ 		return NULL;    /* the library wrote the sentence; it names the GPU's own reason */
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -151,6 +151,15 @@
+  *
+  * 0, or -1 and a sentence. `fourcc` and `bytes_per_pixel` may be NULL.
+  */
++/*
++ * metal 0025 (boot-arg sweetmetal_xr=1, default off): the extended-range formats 550-555 are
++ * served under a stand-in of the same size: 550/551/554/555 (surfaces the kernel makes as BGRA)
++ * as BGRA8Unorm(_sRGB), 552/553 ('w40a', 8 bytes) as RGBA16Float. Writer and reader both go
++ * through this driver, so a surface keeps its colours; values above 1.0 are clipped.
++ * rwd_xr_alias is set once by RedwoodMetal; 0 = the old refusal.
++ */
++extern int rwd_xr_alias;
++unsigned rwd_xr_alias_format(unsigned metal_pixel_format);
+ int rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc,
+ 			unsigned *bytes_per_pixel, char *why, size_t why_size);
+ 
