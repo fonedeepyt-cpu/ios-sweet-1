@@ -1,0 +1,132 @@
+From: HakiOS
+Subject: [PATCH 0175] sweet: backlight nits keys (sweetbacklight=2, default off)
+
+What: with sweetbacklight=2 the AppleARMBacklight service (0172/0173) also publishes
+user-accessible-max-nits (500) and digital-dimming-min-nits (2), both 16.16 nits, and accepts
+brightness-nits (16.16 nits, 0..500) and DisplayBrightnessSliderPosition (16.16, 0..1) in
+setProperties, mapped linearly to DCS 0x51 levels 8..2047. A zero value is ignored (level kept).
+sweetbacklight=1 is unchanged; without the boot-arg nothing changes.
+Why: 0187x: backboardd (16.7) sent only brightness-nits 0, DisplayBrightnessSliderPosition 0,
+brightness-nits-cap, DisplayBrightness and CompensationTweak; 0173 accepted only brightness and
+BrightnessMilliNits, so no DCS write ever happened. CoreBrightness reads the two nits-range keys.
+Log: "SWEET BL: <proc> setProperties key ..." (now up to 40 calls, one level into dictionaries),
+"SWEET BL: DCS 0x51 level N", "SWEET BL: no non-zero brightness key; level kept".
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3cac518..5297df9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -227,6 +227,8 @@ class AppleARMBacklight : public IOService {
+ 	thread_call_t  fCall;
+ 	uint32_t       fWanted, fSent, fValue, fFailures;
+ 	unsigned       fLogged;
++	bool           fNits;          /* 0175: sweetbacklight=2, nits keys + nits range published */
++	void           requestFraction(uint64_t value, uint64_t full);
+ 	static void    applyCall(thread_call_param_t owner, thread_call_param_t);
+ 	int            sendLevel(uint32_t level);
+ 	void           publish(void);
+@@ -954,7 +956,7 @@ AppleCLCD::start(IOService *provider)
+ 	 */
+ 	int backlight = 0;
+ 	PE_parse_boot_argn("sweetbacklight", &backlight, sizeof(backlight));
+-	if (backlight == 1) {
++	if (backlight == 1 || backlight == 2) {   /* 0175: 2 = also the nits keys (see setProperties) */
+ 		AppleARMBacklight *bl = new AppleARMBacklight;
+ 		if (bl == NULL || !bl->init() || !bl->attach(this) || !bl->start(this)) {
+ 			IOLog("SWEET BL: backlight service not started\n");
+@@ -988,6 +990,8 @@ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ #define SWEET_BL_MAX            2047u
+ #define SWEET_BL_SCALE          65536u
+ #define SWEET_BL_PEAK_MNITS     420000u   /* panel-peak-brightness 4200000 x 0.1 mnit */
++#define SWEET_BL_NITS_MAX       500u      /* 0175: user-accessible-max-nits (iPhone X class OLED, assumed) */
++#define SWEET_BL_NITS_MIN       2u        /* 0175: digital-dimming-min-nits (assumed) */
+ 
+ /* 0173: Dana 0130 lines 97-131 */
+ bool
+@@ -1045,6 +1049,19 @@ AppleARMBacklight::start(IOService *provider)
+ 	setName("backlight");
+ 	setProperty("backlight-control", true);
+ 	setProperty("DisplayStateControlSupported", false);
++	/*
++	 * 0175 (sweetbacklight=2): backboardd (16.7) sends brightness-nits / DisplayBrightnessSliderPosition,
++	 * not brightness; its first call had nits 0. CoreBrightness reads user-accessible-max-nits and
++	 * digital-dimming-min-nits (strings in CoreBrightness, dsc 20H392), which nothing published:
++	 * publish them (16.16 nits, SWEET_BL_NITS_MAX / SWEET_BL_NITS_MIN; values not from a real ADT).
++	 */
++	uint32_t mode = 0;
++	PE_parse_boot_argn("sweetbacklight", &mode, sizeof(mode));
++	fNits = mode == 2;
++	if (fNits) {
++		setProperty("user-accessible-max-nits", (unsigned long long)SWEET_BL_NITS_MAX << 16, 32);
++		setProperty("digital-dimming-min-nits", (unsigned long long)SWEET_BL_NITS_MIN << 16, 32);
++	}
+ 	publish();
+ 	registerService();
+ 	IOLog("SWEET BL: AppleARMBacklight published (DCS 0x51, levels %u..%u)\n", SWEET_BL_MIN, SWEET_BL_MAX);
+@@ -1103,7 +1120,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	if (dict == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (fLogged < 12) {
++	if (fLogged < 40) {   /* 0175: was 12; slider moves must show up */
+ 		/* Record the exact keys CoreBrightness/backboardd use on this build. */
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+@@ -1115,6 +1132,19 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 				const bool numeric = sweet_bl_number(v, &n);
+ 				IOLog("SWEET BL: %s setProperties key %s %s %llu\n", name, key->getCStringNoCopy(),
+ 				    v ? v->getMetaClass()->getClassName() : "null", numeric ? n : 0);
++				/* 0175: one level into dictionaries (DisplayBrightness, CompensationTweak) */
++				OSDictionary *inner = OSDynamicCast(OSDictionary, v);
++				OSCollectionIterator *in = inner != NULL ? OSCollectionIterator::withCollection(inner) : NULL;
++				if (in != NULL) {
++					while (OSSymbol *k2 = OSDynamicCast(OSSymbol, in->getNextObject())) {
++						OSObject *v2 = inner->getObject(k2);
++						uint64_t n2 = 0;
++						const bool num2 = sweet_bl_number(v2, &n2);
++						IOLog("SWEET BL:   %s.%s %s %llu\n", key->getCStringNoCopy(), k2->getCStringNoCopy(),
++						    v2 ? v2->getMetaClass()->getClassName() : "null", num2 ? n2 : 0);
++					}
++					in->release();
++				}
+ 			}
+ 			it->release();
+ 		}
+@@ -1139,9 +1169,37 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		request(level, (uint32_t)((value * SWEET_BL_SCALE) / SWEET_BL_PEAK_MNITS));
+ 		return kIOReturnSuccess;
+ 	}
++	if (fNits) {
++		/*
++		 * 0175: brightness-nits (16.16 nits) first, then DisplayBrightnessSliderPosition (16.16, 0..1).
++		 * 0 is ignored (not sent): the first call at boot carried nits 0 and slider 0, and level 8
++		 * would leave the screen nearly black.
++		 */
++		if (sweet_bl_number(source->getObject("brightness-nits"), &value) && value != 0) {
++			requestFraction(value, (uint64_t)SWEET_BL_NITS_MAX << 16);
++			return kIOReturnSuccess;
++		}
++		if (sweet_bl_number(source->getObject("DisplayBrightnessSliderPosition"), &value) && value != 0) {
++			requestFraction(value, SWEET_BL_SCALE);
++			return kIOReturnSuccess;
++		}
++		IOLog("SWEET BL: no non-zero brightness key; level kept\n");
++		return kIOReturnSuccess;
++	}
+ 	return kIOReturnUnsupported;
+ }
+ 
++/* 0175: value / full of the range (clamped) -> DCS level */
++void
++AppleARMBacklight::requestFraction(uint64_t value, uint64_t full)
++{
++	if (value > full) {
++		value = full;
++	}
++	const uint32_t level = SWEET_BL_MIN + (uint32_t)((value * (SWEET_BL_MAX - SWEET_BL_MIN)) / full);
++	request(level, (uint32_t)((value * SWEET_BL_SCALE) / full));
++}
++
+ /* 0173: Dana 0130 lines 216-226. Coalesce: only the newest level is sent, from thread context. */
+ void
+ AppleARMBacklight::request(uint32_t level, uint32_t value)

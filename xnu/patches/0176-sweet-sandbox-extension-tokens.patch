@@ -1,0 +1,124 @@
+From: HakiOS
+Subject: [PATCH 0176] sweet: sandbox extension issue/consume tokens (sweetsbext=1, default off)
+
+What: with sweetsbext=1 the stand-in "Sandbox" policy answers op 5 (extension issue) with a
+well-formed token (<64 hex>;00;...;<class>;01;01000004;<id>;<path>, copied out NUL-terminated to
+the caller's 2048-byte buffer) and op 6 (extension consume) with a positive handle. Without the
+boot-arg both still return ENOENT.
+Why: FileProvider passes file access between fileproviderd, its extensions and apps as sandbox
+extension tokens; every issue returned NULL, so LocalStorageFileProvider ("On My iPhone") never ran
+(no exec in any log) and Files could not open the phone's storage. No security change: the
+stand-in allows every check already; this only stops failing token calls.
+ABI: libsystem_sandbox, dsc 20H392 (docs/agent-progress/SPEC_SANDBOX_EXT-2026-11-28.md).
+Log: "SWEET Sandbox: issue N <proc> class <c> type <t> path <p> -> err" and
+"SWEET Sandbox: consume N <proc>" (first 8 of each).
+---
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 98c820e..8d076f7 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -24,6 +24,8 @@
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
++#include <libkern/OSAtomic.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+@@ -345,6 +347,85 @@ sweet_sandbox_container_path(user_addr_t arg)
+ 	return err;
+ }
+ 
++/*
++ * 0176 (sweetsbext=1, default off): sandbox extension tokens. FileProvider hands file access
++ * between fileproviderd, its extensions and apps as tokens; with issue (op 5) and consume (op 6)
++ * returning ENOENT every token is NULL and LocalStorageFileProvider ("On My iPhone") never runs.
++ * No security change: this stand-in enforces nothing, so a token is only a well-formed string.
++ * ABI (libsystem_sandbox, dsc 20H392, SPEC_SANDBOX_EXT-2026-11-28.md):
++ *   op 5 args = 7 x u64 {char *class, u32 type, char *path, u32 flags, char *out (2048), pid, u32}
++ *   op 6 args = {char *token, u64 length, int64 *handle}
++ */
++static TUNABLE(uint32_t, sweet_sbext, "sweetsbext", 0);
++#define SWEET_SBEXT_TOKEN 2048
++static volatile SInt64 sweet_sbext_count;
++
++static int
++sweet_sandbox_extension_issue(struct proc *p, user_addr_t arg)
++{
++	uint64_t a[7];
++	char cls[128];
++	char path[MAXPATHLEN];
++	char *tok;
++	size_t done = 0;
++	int n, err;
++
++	if (copyin(arg, a, sizeof(a)) != 0 || a[4] == 0) {
++		return ENOENT;
++	}
++	cls[0] = '\0';
++	path[0] = '\0';
++	if (a[0] != 0 && copyinstr((user_addr_t)a[0], cls, sizeof(cls), &done) != 0) {
++		return ENOENT;
++	}
++	if (a[2] != 0 && copyinstr((user_addr_t)a[2], path, sizeof(path), &done) != 0) {
++		return ENOENT;
++	}
++	tok = (char *)kalloc_data(SWEET_SBEXT_TOKEN, Z_WAITOK | Z_ZERO);
++	if (tok == NULL) {
++		return ENOMEM;
++	}
++	const SInt64 id = OSIncrementAtomic64(&sweet_sbext_count) + 1;
++	n = snprintf(tok, SWEET_SBEXT_TOKEN,
++	    "%016llx%016llx%016llx%016llx;00;00000000;00000000;00000000;000000000000001a;%s;01;01000004;%016llx;%s",
++	    0x5357454554534245ULL, (unsigned long long)id, (unsigned long long)a[1], (unsigned long long)a[3],
++	    cls, (unsigned long long)id, path);
++	if (n <= 0 || n >= SWEET_SBEXT_TOKEN) {
++		err = ENAMETOOLONG;
++	} else {
++		err = copyout(tok, (user_addr_t)a[4], (size_t)n + 1);
++	}
++	if (id <= 8) {
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: issue %lld %s class %s type %llu path %s -> %d\n", (long long)id, name, cls,
++		    (unsigned long long)a[1], path, err);
++	}
++	kfree_data(tok, SWEET_SBEXT_TOKEN);
++	return err;
++}
++
++static int
++sweet_sandbox_extension_consume(struct proc *p, user_addr_t arg)
++{
++	uint64_t a[3];
++	static volatile SInt64 consumed;
++
++	if (copyin(arg, a, sizeof(a)) != 0) {
++		return ENOENT;
++	}
++	const int64_t handle = (int64_t)OSIncrementAtomic64(&consumed) + 1;
++	if (a[2] != 0 && copyout(&handle, (user_addr_t)a[2], sizeof(handle)) != 0) {
++		return EFAULT;
++	}
++	if (handle <= 8) {
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SWEET Sandbox: consume %lld %s\n", (long long)handle, name);
++	}
++	return 0;
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -358,7 +439,9 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	case 4:         /* container path (pid) */
+ 		return sweet_sandbox_container_path(arg);
+ 	case 5:         /* extension issue */
++		return sweet_sbext ? sweet_sandbox_extension_issue(p, arg) : ENOENT;
+ 	case 6:         /* extension consume */
++		return sweet_sbext ? sweet_sandbox_extension_consume(p, arg) : ENOENT;
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
