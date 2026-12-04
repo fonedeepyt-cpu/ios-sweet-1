@@ -8,7 +8,10 @@ State 2026-12-04 (details: `LINES_TRIAGE-2026-12-04.md`, `VISIBLE_FAULTS-2026-12
   coverage bug found. Not examined: vertex stage seams (`fixed_vert_lph_spc` f16), real FC values, dither inputs.
 - Side finding (perf, host only): FCs are not folded, every variant compiles the full uber-shader (23k instr, 48 regs).
 
-Proposed slice (one metal build, one flash of the root, needs the user's yes: `b2-0189.raw` is not `work1.raw`):
+Proposed slice (one metal build, one flash of the root). Flash of `b2-0189.raw` + this payload via
+`tools/metal-flash-test.sh`: APPROVED by the user on 2026-12-04 for this slice (previous session). CLAUDE.md wants the
+confirmation in the current session: re-confirm in one line just before flashing (product `sweet`, rollback image
+present, rung stated).
 1. Plug-in boot-arg `sweetmetal_fc=<idx:val,...>` forcing function constants at pipeline creation (bisect tool), and
    a once-per-label log of every set FC value (lets the host compile the exact variants).
 2. On the phone, with `sweetshot*` args removed for room: A = base; B = `sweetmetal_fc=22:0` (no dither noise texture).
