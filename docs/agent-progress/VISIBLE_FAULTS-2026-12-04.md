@@ -52,3 +52,14 @@ Refused surfaces: only CollectionsPoster 1x1 BGRA bpr 16 and AegirPoster 750x162
 SpringBoard surface is refused, so the line pattern on glyphs/rounded edges is NOT this rule.
 Fix: xnu 0179 `sweetgpu_share=1` (1-byte elements in 64-byte rows; one-row surfaces with the row
 reported rounded to 64). The userland shadow spec (SPEC_SURFACE_SHADOW) is parked: not needed for these two.
+
+## 0191s / 0192n (user at the phone)
+- User: other wallpapers render, Collections posters do not (black preview, grey gallery placeholders);
+  rdar:45025538 bar present at scale 2. User's hypothesis: the canvas scale change (750x1624 @2x on an
+  iPhone X identity) broke Collections. 0179 shares both earlier refused surfaces; AegirPoster still aborts.
+- New refusal in 0191s: SpringBoard 525x1137 'RGhA' bpe 8 bpr 4208 (needs 128-byte rows). The kernel
+  advertises 64-byte row alignment (sel 13 limits) but this caller does not follow it. Candidate for the
+  black Collections preview; not shown.
+- Native (0192n) never left the verbose screen: present starvation with `sweetmetal_async=1` (TEST_LOG).
+  Kernel fix candidate (SweetFramebuffer vsync): when the newest swap is not drawn, keep presenting the
+  last drawn one instead of dropping it. 0192m = native without `sweetmetal_async` tests the inference.

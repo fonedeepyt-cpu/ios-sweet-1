@@ -1,0 +1,37 @@
+From: HakiOS
+Subject: [PATCH 0180] sweet fb: native canvas frames were never copied (bounds check used the unclipped source size)
+
+What: in AppleCLCD::present()'s unscaled path, the check of the last byte read used the
+swap record's source size (sw x sh, from 0129) instead of the clipped w x h the copy reads.
+
+Why: with the native 1125x2436 canvas on the 1080x2400 panel, sx/sy are shifted by fOffX 22 /
+fOffY 18 before the check, so sx + sw and sy + sh ran past the surface: every frame failed the
+check (src = 0), nothing was copied, and the panel kept the boot text. 0192m (no async):
+33440 presents, 0 panel copies, user saw only the verbose screen. The scaled paths (750x1624,
+828x1792) have their own clip and are not affected.
+
+How to see it: native boot (SWEET_SCALE=3) shows SpringBoard; "SWEET FB copy: N copies" lines
+appear in the log once a second.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f3a34ab..8f80557 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2829,8 +2829,15 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)fHeight - dy) {
+ 			h = (int32_t)fHeight - dy;
+ 		}
+-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + sh - 1) * s->bytesPerRow +
+-		    (uint64_t)(sx + sw) * 4;
++		/*
++		 * 0180: the last byte this copy reads: h rows of w pixels from sy, sx, both already
++		 * clipped to the surface and the panel above. 0129 had put the unclipped source size
++		 * (sw x sh) here; with the native canvas's offset (fOffX 22, fOffY 18 for 1125x2436 on
++		 * 1080x2400) that ran past the surface, so every native frame was dropped uncopied and
++		 * the panel kept the boot text (0192m: 33440 presents, 0 copies).
++		 */
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++		    (uint64_t)(sx + w) * 4;
+ 		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
