@@ -1,0 +1,261 @@
+From: HakiOS
+Subject: [PATCH 0182] xnu 0182: sweetgpu_share bit 4: 8-byte surfaces in 128-byte rows (SweetSurface rounds, RedwoodGPU shares); failed creates log their keys
+
+What (boot-arg sweetgpu_share, bit 4; bits 1 and 2 of 0179 unchanged):
+- SweetSurface sweet_surface_layout: a surface with no IOSurfacePlaneInfo, bpe 8, element 1x1, no
+  IOSurfaceAddress (not wrapped; wrapClient never lays out) and rows not a multiple of 128 gets its rows
+  rounded up to 128 bytes before end/size are computed. If any OSNumber key ending in "Size" (IOSurfaceAllocSize)
+  is non-zero and smaller than the new end, rows are kept and that is logged (first 8). The first 8 roundings:
+  "SWEET SURF: <proc> surface <id> WxH fmt %#x rows A -> B (sweetgpu_share bit 4)". The lock result (+0x28)
+  returns the rounded rows.
+- RedwoodGPU surfaceBuffer: also shares non-pool surfaces with bpe 8, planeCount <= 1, element 1x1, rows a
+  multiple of 128, not wrapped. First 8 logged as "... shared (sweetgpu_share bit 4), rows R".
+- Always on, log only: the first 8 failed creates log every key (max 16) as
+  "SWEET SURF: create failed key <key> <class> <value>" (OSNumber value and bits, OSData length, OSString text).
+
+Why (0196a): SpringBoard's 525x1137 'RGhA' (bpe 8, bpr 4208) refused by rule 0099, not drawn under Metal.
+A6xx linear pitch for an 8-byte pixel must be 128-byte aligned (Mesa 25.0.7 fd6_layout.c:181-206).
+PosterBoard's 5 creates fail 0xe00002bd with 0x0 bpr 0: their keys are unknown.
+
+Test: boot with sweetgpu_share=7, bisect with 3 and 4; "rows 4208 -> 4224" and "shared (sweetgpu_share bit 4)"
+lines; SpringBoard 'RGhA' surface drawn (user); "create failed key" lines for PosterBoard; no GPU stop
+(SWEET FREEZE / fence progress), metaltest 24/24.
+---
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index a79697d..5d8a88a 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1558,6 +1558,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	 * 480-byte rows among them) and the GPU stopped after a minute. A surface
+ 	 * refused here is filled into a texture by eagl and read back (a copy).
+ 	 * Under Metal (redwoodmetal) nothing copies it: the texture is nil and the layer is not drawn.
++	 * 0179/0182: boot-arg sweetgpu_share bits 1, 2 and 4 share more kinds (below).
+ 	 *
+ 	 * 0177: logged once per surface (the first 128 surfaces), naming the process that made it, and
+ 	 * every 4096th refusal counted. 0189u: the first 16 refusals were all one 1x1 surface of
+@@ -1571,11 +1572,16 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	 * 64-aligned LA08 rows too), 1 = one-row 4-byte surfaces whatever their row length (CollectionsPoster's 1x1 BGRA, bpr 16: the wallpaper), described with the
+ 	 * row rounded up to 64 bytes since no second row is ever read. 2-byte (LA08) and 8-byte
+ 	 * elements stay refused: LA08 is in the GPU stop above, 8-byte pixels need 128-byte rows.
++	 *
++	 * 0182: bit 4 = 8-byte elements in 128-byte rows (the A6xx pitch alignment for an 8-byte pixel,
++	 * Mesa fd6_layout.c), one plane, not wrapped client memory. SweetSurface rounds such surfaces'
++	 * rows up to 128 bytes at creation under the same bit (SpringBoard's 525x1137 'RGhA', bpr 4208,
++	 * refused and not drawn in 0196a). Not proven safe: no 8-byte surface has been shared before.
+ 	 */
+ 	static int share = -1;
+ 	if (share < 0) {
+ 		int v = 0;
+-		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 3) : 0;
++		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 7) : 0;
+ 	}
+ 	uint32_t rowBytes = s->bytesPerRow;
+ 	bool shareable = s->gpuPool ||
+@@ -1585,6 +1591,8 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 		int kind = -1;
+ 		if ((share & 2) && s->bytesPerElement == 1 && (s->bytesPerRow & 63) == 0) {
+ 			kind = 1;
++		} else if ((share & 4) && s->bytesPerElement == 8 && (s->bytesPerRow & 127) == 0 && !s->wrapped) {
++			kind = 2;
+ 		} else if ((share & 1) && s->bytesPerElement == 4 && s->height == 1 && !s->wrapped &&
+ 		    rounded <= 0xFFFFFFFFULL && (uint64_t)s->offset + rounded <= round_page_64(s->allocSize)) {
+ 			/* reads only are expected (a texture); the page-rounded allocation bounds the GPU either way */
+@@ -1593,12 +1601,12 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 		}
+ 		if (kind >= 0) {
+ 			/* logged per kind, the first 8 calls each: the 1x1 is asked for every frame */
+-			static volatile SInt32 told[2];
++			static volatile SInt32 told[3];
+ 			shareable = true;
+ 			if (OSIncrementAtomic(&told[kind]) < 8) {
+ 				IOLog("SWEET GPU: surface %u of %s (%ux%u fmt %#x bpe %u bpr %u) shared (sweetgpu_share bit %u), rows %u\n",
+ 				    s->id, s->creator[0] ? s->creator : "?", s->width, s->height, s->pixelFormat,
+-				    s->bytesPerElement, s->bytesPerRow, kind == 0 ? 1u : 2u, rowBytes);
++				    s->bytesPerElement, s->bytesPerRow, kind == 0 ? 1u : (kind == 1 ? 2u : 4u), rowBytes);
+ 			}
+ 		}
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 30755a3..36996db 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -589,12 +589,64 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
+ 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
+ }
+ 
+-/* Geometry from the creation properties (IOSurface.h keys). */
++/*
++ * 0182: boot-arg sweetgpu_share bit 4 (bits 1 and 2 are RedwoodGPU's, 0179): one-plane surfaces of
++ * 8-byte pixels get their rows rounded up to 128 bytes, the A6xx pitch alignment for an 8-byte pixel
++ * (Mesa fd6_layout.c: 1 << (pitchalign + 6), pitchalign = cpp_shift - 2 for cpp > 4), so that
++ * RedwoodGPU can share them. SpringBoard's 525x1137 'RGhA' (bpr 4208) was refused and not drawn (0196a).
++ * Never for wrapped client memory: those rows are the owner's, and the wrapped surfaces never come
++ * through here (IOSurfaceAddress is checked; wrapClient does not lay out). Never when the client
++ * said how big the surface is (any "...Size" number) and the rounded rows would not fit in it.
++ */
++static bool
++sweet_surface_rgha_rows_on(void)
++{
++	static int share = -1;
++	if (share < 0) {
++		int v = 0;
++		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 4) : 0;
++	}
++	return share != 0;
++}
++
++/* 0182: a size the client gave (an OSNumber key whose name ends in "Size") smaller than end, or 0 */
++static uint64_t
++sweet_surface_size_key_below(OSDictionary *props, uint64_t end, const char **which)
++{
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++	OSObject *obj;
++	uint64_t found = 0;
++
++	if (it == NULL) {
++		*which = "?";
++		return 1;       /* cannot tell: keep the old rows */
++	}
++	while (found == 0 && (obj = it->getNextObject()) != NULL) {
++		OSSymbol *key = OSDynamicCast(OSSymbol, obj);
++		if (key == NULL) {
++			continue;
++		}
++		const char *k = key->getCStringNoCopy();
++		size_t kl = strlen(k);
++		OSNumber *n = OSDynamicCast(OSNumber, props->getObject(key));
++		if (n != NULL && kl >= 4 && strcmp(k + kl - 4, "Size") == 0 &&
++		    n->unsigned64BitValue() != 0 && n->unsigned64BitValue() < end) {
++			found = n->unsigned64BitValue();
++			*which = k;
++		}
++	}
++	it->release();
++	return found;
++}
++
++/* Geometry from the creation properties (IOSurface.h keys). rows_from: 0182, the client's rows if rounded, else 0. */
+ static IOReturn
+-sweet_surface_layout(SweetSurface *s, OSDictionary *props)
++sweet_surface_layout(SweetSurface *s, OSDictionary *props, uint32_t *rows_from)
+ {
+ 	uint64_t end;
+ 
++	*rows_from = 0;
++
+ 	s->width = sweet_dict_u32(props, "IOSurfaceWidth", 0);
+ 	s->height = sweet_dict_u32(props, "IOSurfaceHeight", 0);
+ 	s->bytesPerElement = (uint16_t)sweet_dict_u32(props, "IOSurfaceBytesPerElement", 4);
+@@ -625,6 +677,27 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
+ 		return kIOReturnBadArgument;
+ 	}
++	if ((s->bytesPerRow & 127) != 0 && s->bytesPerElement == 8 && s->elementWidth == 1 &&
++	    s->elementHeight == 1 && props->getObject("IOSurfacePlaneInfo") == NULL &&
++	    props->getObject("IOSurfaceAddress") == NULL && sweet_surface_rgha_rows_on()) {
++		uint64_t rounded = ((uint64_t)s->bytesPerRow + 127) & ~127ULL;
++		uint64_t new_end = (uint64_t)s->offset + rounded * s->height;
++		const char *which = NULL;
++		uint64_t given = sweet_surface_size_key_below(props, new_end, &which);
++		if (rounded > 0xFFFFFFFFULL || given != 0) {
++			static volatile SInt32 kept;
++			if (OSIncrementAtomic(&kept) < 8) {
++				char name[32];
++				proc_selfname(name, sizeof(name));
++				IOLog("SWEET SURF: %s %ux%u fmt %#x rows %u not rounded to %llu: %s %llu < %llu (sweetgpu_share bit 4)\n",
++				    name, s->width, s->height, s->pixelFormat, s->bytesPerRow, rounded,
++				    which != NULL ? which : "rows", given, new_end);
++			}
++		} else {
++			*rows_from = s->bytesPerRow;
++			s->bytesPerRow = (uint32_t)rounded;
++		}
++	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+ 	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+@@ -1068,6 +1141,48 @@ sweet_surf_log_props(uint32_t id, OSDictionary *props)
+ 	it->release();
+ }
+ 
++/*
++ * 0182: one line per key of a failed create's properties (at most 16): the key, its class and its
++ * value (numbers with their width in bits, data its length, strings their text, else the class).
++ */
++static void
++sweet_surf_log_failed_keys(OSDictionary *props)
++{
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++	OSObject *obj;
++	unsigned int count = 0;
++
++	if (it == NULL) {
++		IOLog("SWEET SURF: create failed key ? (no iterator, %u keys)\n", props->getCount());
++		return;
++	}
++	while (count < 16 && (obj = it->getNextObject()) != NULL) {
++		OSSymbol *key = OSDynamicCast(OSSymbol, obj);
++		OSObject *value = key != NULL ? props->getObject(key) : NULL;
++		const char *k = key != NULL ? key->getCStringNoCopy() : "?";
++		const char *cls = value != NULL ? value->getMetaClass()->getClassName() : "null";
++		OSNumber *number;
++		OSString *string;
++		OSData *data;
++
++		count++;
++		if ((number = OSDynamicCast(OSNumber, value)) != NULL) {
++			IOLog("SWEET SURF: create failed key %s %s %llu (%#llx) bits %u\n", k, cls,
++			    number->unsigned64BitValue(), number->unsigned64BitValue(), number->numberOfBits());
++		} else if ((data = OSDynamicCast(OSData, value)) != NULL) {
++			IOLog("SWEET SURF: create failed key %s %s length %u\n", k, cls, data->getLength());
++		} else if ((string = OSDynamicCast(OSString, value)) != NULL) {
++			IOLog("SWEET SURF: create failed key %s %s \"%.64s\"\n", k, cls, string->getCStringNoCopy());
++		} else {
++			IOLog("SWEET SURF: create failed key %s %s\n", k, cls);
++		}
++	}
++	if (props->getCount() > count) {
++		IOLog("SWEET SURF: create failed key ... %u more not logged\n", props->getCount() - count);
++	}
++	it->release();
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
+@@ -1105,7 +1220,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		return kIOReturnNoMemory;
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+-	ret = sweet_surface_layout(s, props);
++	uint32_t rows_from = 0;
++	ret = sweet_surface_layout(s, props, &rows_from);
+ 	/*
+ 	 * IOSurfaceAddress: a surface around memory the creator has already.
+ 	 * CoreAnimation's GL renderer makes its pictures (applications' icons,
+@@ -1181,6 +1297,25 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+ 	}
++	if (ret == kIOReturnSuccess && rows_from != 0) {
++		static volatile SInt32 rounded_told;
++		if (OSIncrementAtomic(&rounded_told) < 8) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			IOLog("SWEET SURF: %s surface %u %ux%u fmt %#x rows %u -> %u (sweetgpu_share bit 4)\n",
++			    name, s->id, s->width, s->height, s->pixelFormat, rows_from, s->bytesPerRow);
++		}
++	}
++	/*
++	 * 0182: every key of the first 8 failed creates (at most 16 each), with its class and value:
++	 * PosterBoard's creates failed 0xe00002bd with no width, height or rows we could read (0196a).
++	 */
++	if (ret != kIOReturnSuccess) {
++		static volatile SInt32 failed_told;
++		if (OSIncrementAtomic(&failed_told) < 8) {
++			sweet_surf_log_failed_keys(props);
++		}
++	}
+ 	/*
+ 	 * 0140: B1 needs to know what CoreAnimation asks for when it creates its
+ 	 * per-frame framebuffer surface: the properties of the first six 4 MB+
