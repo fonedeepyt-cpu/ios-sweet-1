@@ -1,0 +1,163 @@
+Subject: metal 0028: import MTLPixelFormatA8Unorm (1) and RG8Unorm (30) over 'A008' / 'LA08' surfaces (boot-arg sweetmetal_smallfmt=1)
+
+backboardd's compositor asked to import surfaces as pixel format 30 (16 times, the first in a
+pipeline with fc_has_noise_tex=1) and 1 (once) in 0196a, and both were refused: rwd_formats had
+neither. CoreAnimation's 'LA08' (bpe 2) surfaces are RG8Unorm, 'A008' (bpe 1) A8Unorm. The library
+already maps 1 to PIPE_FORMAT_A8_UNORM and 30 to PIPE_FORMAT_R8G8_UNORM (air_metal.c, the table
+rwa_texture_from_surface uses), so only the bridge's table changes. Both rows are served only with
+boot-arg sweetmetal_smallfmt=1 (read once from kern.bootargs, the RedwoodMetal way; rwd_small_formats
+lets a test force it); without it the refusal text is what it was. The kernel shares bpe 1 under
+sweetgpu_share bit 2 and bpe 2 under bit 8 (xnu 0182). drawable_test --refusals checks both
+states, the FourCCs and byte sizes, and a 640-byte 'LA08' row.
+
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index 872b08b..c658c69 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -159,6 +159,11 @@ int rwd_surface_fits_adreno(const struct rwd_surface *surface, unsigned bytes_pe
+  * rwd_xr_alias is set once by RedwoodMetal; 0 = the old refusal.
+  */
+ extern int rwd_xr_alias;
++/*
++ * metal 0028 (boot-arg sweetmetal_smallfmt=1, default off): 1 (A8Unorm, 'A008', 1 byte) and
++ * 30 (RG8Unorm, 'LA08', 2 bytes) are served. -1 = read the boot-arg on first use; 0/1 forced.
++ */
++extern int rwd_small_formats;
+ unsigned rwd_xr_alias_format(unsigned metal_pixel_format);
+ int rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc,
+ 			unsigned *bytes_per_pixel, char *why, size_t why_size);
+diff --git a/userland/src/redwooddrawable.m b/userland/src/redwooddrawable.m
+index e1a7f35..6a5845b 100644
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -70,6 +70,7 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <sys/sysctl.h>
+ 
+ #include "redwood_drawable.h"
+ 
+@@ -377,11 +378,21 @@
+ 	unsigned bytes_per_pixel;
+ 	int substituted;      /* the kernel turns this FourCC into something else */
+ 	const char *name;
++	int small;            /* metal 0028: served only with boot-arg sweetmetal_smallfmt=1 */
+ };
+ 
+ static const struct rwd_format rwd_formats[] = {
+ 	{  10, 'A008', 1, 0, "MTLPixelFormatR8Unorm" },
+ 	{  11, 'A008', 1, 0, "MTLPixelFormatR8Unorm_sRGB" },
++	/*
++	 * metal 0028: CoreAnimation's 1- and 2-byte surfaces ('A008' alpha masks, 'LA08' text),
++	 * which backboardd's compositor asked to import as 1 and 30 in 0196a ("no drawable: pixel
++	 * format 30" x16, "pixel format 1" x1). The library maps them to PIPE_FORMAT_A8_UNORM and
++	 * PIPE_FORMAT_R8G8_UNORM (air_metal.c); the kernel shares bpe 1 under sweetgpu_share bit 2
++	 * and bpe 2 under bit 8. Off without sweetmetal_smallfmt=1, and then refused as before.
++	 */
++	{   1, 'A008', 1, 0, "MTLPixelFormatA8Unorm", 1 },
++	{  30, 'LA08', 2, 0, "MTLPixelFormatRG8Unorm", 1 },
+ 	{  70, 'RGBA', 4, 0, "MTLPixelFormatRGBA8Unorm" },
+ 	{  71, 'RGBA', 4, 0, "MTLPixelFormatRGBA8Unorm_sRGB" },
+ 	{  80, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm" },
+@@ -399,6 +410,36 @@
+ 
+ int rwd_xr_alias;
+ 
++/*
++ * metal 0028: boot-arg sweetmetal_smallfmt=1 (default off) serves the table's small entries.
++ * -1 = not read yet; read once from kern.bootargs the way RedwoodMetal reads its sweetmetal_*
++ * boot-args (the key at the start of a word, value '1'). A test may set it to 0 or 1 first.
++ */
++int rwd_small_formats = -1;
++
++#define RWD_SMALLFMT_KEY "sweetmetal_smallfmt="
++
++static int
++rwd_small_formats_on(void)
++{
++	if (rwd_small_formats < 0) {
++		char args[1024] = "";
++		size_t size = sizeof(args) - 1;
++		const char *at = NULL;
++
++		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++			for (at = args; (at = strstr(at, RWD_SMALLFMT_KEY)) != NULL;
++			     at += strlen(RWD_SMALLFMT_KEY)) {
++				if (at == args || at[-1] == ' ') {
++					break;
++				}
++			}
++		}
++		rwd_small_formats = at != NULL && at[strlen(RWD_SMALLFMT_KEY)] == '1';
++	}
++	return rwd_small_formats;
++}
++
+ unsigned
+ rwd_xr_alias_format(unsigned metal_pixel_format)
+ {
+@@ -431,7 +472,7 @@
+ 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
+ 		const struct rwd_format *f = &rwd_formats[i];
+ 
+-		if (f->metal != metal_pixel_format) {
++		if (f->metal != metal_pixel_format || (f->small && !rwd_small_formats_on())) {
+ 			continue;
+ 		}
+ 		if (f->substituted) {
+@@ -491,6 +532,9 @@
+ 	size_t sn = 0, rn = 0;
+ 
+ 	for (size_t i = 0; i < sizeof(rwd_formats) / sizeof(rwd_formats[0]); i++) {
++		if (rwd_formats[i].small && !rwd_small_formats_on()) {
++			continue;    /* metal 0028: off, the sentence is what it was */
++		}
+ 		char *into = rwd_formats[i].substituted ? refused : served;
+ 		size_t *at = rwd_formats[i].substituted ? &rn : &sn;
+ 		int wrote = snprintf(into + *at, (rwd_formats[i].substituted ? sizeof(refused)
+diff --git a/userland/src/drawable_test.c b/userland/src/drawable_test.c
+index 941880e..e9efbec 100644
+--- a/userland/src/drawable_test.c
++++ b/userland/src/drawable_test.c
+@@ -205,6 +205,40 @@ refusals(void)
+ 	CHECK(strstr(why, "two planes") != NULL,
+ 	    "... which still says what the block above it was");
+ 
++	/*
++	 * metal 0028: 1 (A8Unorm) and 30 (RG8Unorm) only with sweetmetal_smallfmt=1. Off, they
++	 * fall to the general refusal, whose list of served formats must not name them.
++	 */
++	int small_was = rwd_small_formats;
++	rwd_small_formats = 0;
++	why[0] = 0;
++	CHECK(rwd_format_of_metal(30, NULL, NULL, why, sizeof(why)) != 0,
++	    "without sweetmetal_smallfmt=1, RG8Unorm (30) must be refused as before");
++	CHECK(strstr(why, "It serves 10, 11, 70,") != NULL,
++	    "and the served list must be the old one (%s)", why);
++	printf("drawable_test: format 30 off  -> %s\n", why);
++	why[0] = 0;
++	CHECK(rwd_format_of_metal(1, NULL, NULL, why, sizeof(why)) != 0,
++	    "without sweetmetal_smallfmt=1, A8Unorm (1) must be refused as before");
++	rwd_small_formats = 1;
++	fourcc = 0;
++	cpp = 0;
++	CHECK(rwd_format_of_metal(1, &fourcc, &cpp, why, sizeof(why)) == 0 &&
++	    fourcc == 0x41303038 && cpp == 1, "with it, MTLPixelFormatA8Unorm is 'A008', 1 byte");
++	fourcc = 0;
++	cpp = 0;
++	CHECK(rwd_format_of_metal(30, &fourcc, &cpp, why, sizeof(why)) == 0 &&
++	    fourcc == 0x4c413038 && cpp == 2, "with it, MTLPixelFormatRG8Unorm is 'LA08', 2 bytes");
++	fourcc = 0;
++	CHECK(rwd_format_of_metal(10, &fourcc, &cpp, why, sizeof(why)) == 0 &&
++	    fourcc == 0x41303038 && cpp == 1, "R8Unorm (10) is still 'A008', 1 byte");
++	struct rwd_surface la = { .surface = 2, .width = 300, .height = 20, .rowBytes = 640,
++				  .size = 640 * 20, .planes = 1 };
++	why[0] = 0;
++	CHECK(rwd_surface_fits_adreno(&la, 2, why, sizeof(why)) == 0,
++	    "an 'LA08' surface of 640-byte rows fits (64-byte pitch for 2-byte pixels)");
++	rwd_small_formats = small_was;
++
+ 	struct rwd_surface s = { .surface = 1, .width = 1080, .height = 2400, .rowBytes = 4320,
+ 				 .size = 4320 * 2400, .planes = 1 };
+ 	why[0] = 0;

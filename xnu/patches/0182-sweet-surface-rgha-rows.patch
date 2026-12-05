@@ -1,39 +1,44 @@
 From: HakiOS
-Subject: [PATCH 0182] xnu 0182: sweetgpu_share bit 4: 8-byte surfaces in 128-byte rows (SweetSurface rounds, RedwoodGPU shares); failed creates log their keys
+Subject: [PATCH 0182] xnu 0182: sweetgpu_share bits 4 and 8: 8-byte surfaces in 128-byte rows (SweetSurface rounds, RedwoodGPU shares), 2-byte surfaces in 64-byte rows; failed creates log their keys
 
-What (boot-arg sweetgpu_share, bit 4; bits 1 and 2 of 0179 unchanged):
-- SweetSurface sweet_surface_layout: a surface with no IOSurfacePlaneInfo, bpe 8, element 1x1, no
+What (boot-arg sweetgpu_share, bits 4 and 8; bits 1 and 2 of 0179 unchanged; mask now v & 15):
+- bit 4, SweetSurface sweet_surface_layout: a surface with no IOSurfacePlaneInfo, bpe 8, element 1x1, no
   IOSurfaceAddress (not wrapped; wrapClient never lays out) and rows not a multiple of 128 gets its rows
   rounded up to 128 bytes before end/size are computed. If any OSNumber key ending in "Size" (IOSurfaceAllocSize)
   is non-zero and smaller than the new end, rows are kept and that is logged (first 8). The first 8 roundings:
   "SWEET SURF: <proc> surface <id> WxH fmt %#x rows A -> B (sweetgpu_share bit 4)". The lock result (+0x28)
   returns the rounded rows.
-- RedwoodGPU surfaceBuffer: also shares non-pool surfaces with bpe 8, planeCount <= 1, element 1x1, rows a
+- bit 4, RedwoodGPU surfaceBuffer: also shares non-pool surfaces with bpe 8, planeCount <= 1, element 1x1, rows a
   multiple of 128, not wrapped. First 8 logged as "... shared (sweetgpu_share bit 4), rows R".
-- Always on, log only: the first 8 failed creates log every key (max 16) as
+- bit 8, RedwoodGPU surfaceBuffer: also shares non-pool surfaces with bpe 2 ('LA08', Metal RG8Unorm),
+  planeCount <= 1, element 1x1, rows a multiple of 64, not wrapped. First 8 logged as "... (sweetgpu_share bit 8)".
+  Not proven safe: 64-aligned LA08 rows (640/480) were in 0099's GPU stop under eagl.
+- Failed-create key log, always on, log only: the first 8 failed creates log every key (max 16) as
   "SWEET SURF: create failed key <key> <class> <value>" (OSNumber value and bits, OSData length, OSString text).
 
 Why (0196a): SpringBoard's 525x1137 'RGhA' (bpe 8, bpr 4208) refused by rule 0099, not drawn under Metal.
-A6xx linear pitch for an 8-byte pixel must be 128-byte aligned (Mesa 25.0.7 fd6_layout.c:181-206).
-PosterBoard's 5 creates fail 0xe00002bd with 0x0 bpr 0: their keys are unknown.
+A6xx linear pitch is 128-byte aligned for an 8-byte pixel, 64 for cpp <= 4 (Mesa 25.0.7 fd6_layout.c:181-206).
+backboardd's Metal imports of format 30 (RG8Unorm over 'LA08') x16 and 1 (A8Unorm over 'A008') need the
+surfaces shared (userland metal 0028, sweetmetal_smallfmt=1). PosterBoard's 5 creates fail 0xe00002bd with
+0x0 bpr 0: their keys are unknown.
 
-Test: boot with sweetgpu_share=7, bisect with 3 and 4; "rows 4208 -> 4224" and "shared (sweetgpu_share bit 4)"
-lines; SpringBoard 'RGhA' surface drawn (user); "create failed key" lines for PosterBoard; no GPU stop
-(SWEET FREEZE / fence progress), metaltest 24/24.
+Test: boot with sweetgpu_share=15, bisect with 3, 4 and 8; "rows 4208 -> 4224" and "shared (sweetgpu_share bit 4"
+/ "bit 8" lines; SpringBoard 'RGhA' surface drawn (user); "create failed key" lines for PosterBoard; no GPU stop
+(SWEET FREEZE / fence progress), metaltest all pass (25 since metal 0027).
 ---
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index a79697d..5d8a88a 100644
+index a79697d..e17699a 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -1558,6 +1558,7 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
  	 * 480-byte rows among them) and the GPU stopped after a minute. A surface
  	 * refused here is filled into a texture by eagl and read back (a copy).
  	 * Under Metal (redwoodmetal) nothing copies it: the texture is nil and the layer is not drawn.
-+	 * 0179/0182: boot-arg sweetgpu_share bits 1, 2 and 4 share more kinds (below).
++	 * 0179/0182: boot-arg sweetgpu_share bits 1, 2, 4 and 8 share more kinds (below).
  	 *
  	 * 0177: logged once per surface (the first 128 surfaces), naming the process that made it, and
  	 * every 4096th refusal counted. 0189u: the first 16 refusals were all one 1x1 surface of
-@@ -1571,11 +1572,16 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+@@ -1571,11 +1572,19 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
  	 * 64-aligned LA08 rows too), 1 = one-row 4-byte surfaces whatever their row length (CollectionsPoster's 1x1 BGRA, bpr 16: the wallpaper), described with the
  	 * row rounded up to 64 bytes since no second row is ever read. 2-byte (LA08) and 8-byte
  	 * elements stay refused: LA08 is in the GPU stop above, 8-byte pixels need 128-byte rows.
@@ -42,36 +47,41 @@ index a79697d..5d8a88a 100644
 +	 * Mesa fd6_layout.c), one plane, not wrapped client memory. SweetSurface rounds such surfaces'
 +	 * rows up to 128 bytes at creation under the same bit (SpringBoard's 525x1137 'RGhA', bpr 4208,
 +	 * refused and not drawn in 0196a). Not proven safe: no 8-byte surface has been shared before.
++	 * 0182: bit 8 = 2-byte elements ('LA08', Metal RG8Unorm) in 64-byte rows, one plane, not wrapped
++	 * (A6xx pitch for cpp <= 4 is 64 bytes). Not proven safe: LA08 rows 640/480 (64-aligned) were
++	 * in 0099's GPU stop under eagl.
  	 */
  	static int share = -1;
  	if (share < 0) {
  		int v = 0;
 -		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 3) : 0;
-+		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 7) : 0;
++		share = PE_parse_boot_argn("sweetgpu_share", &v, sizeof(v)) ? (v & 15) : 0;
  	}
  	uint32_t rowBytes = s->bytesPerRow;
  	bool shareable = s->gpuPool ||
-@@ -1585,6 +1591,8 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+@@ -1585,6 +1594,10 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
  		int kind = -1;
  		if ((share & 2) && s->bytesPerElement == 1 && (s->bytesPerRow & 63) == 0) {
  			kind = 1;
 +		} else if ((share & 4) && s->bytesPerElement == 8 && (s->bytesPerRow & 127) == 0 && !s->wrapped) {
 +			kind = 2;
++		} else if ((share & 8) && s->bytesPerElement == 2 && (s->bytesPerRow & 63) == 0 && !s->wrapped) {
++			kind = 3;
  		} else if ((share & 1) && s->bytesPerElement == 4 && s->height == 1 && !s->wrapped &&
  		    rounded <= 0xFFFFFFFFULL && (uint64_t)s->offset + rounded <= round_page_64(s->allocSize)) {
  			/* reads only are expected (a texture); the page-rounded allocation bounds the GPU either way */
-@@ -1593,12 +1601,12 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+@@ -1593,12 +1606,12 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
  		}
  		if (kind >= 0) {
  			/* logged per kind, the first 8 calls each: the 1x1 is asked for every frame */
 -			static volatile SInt32 told[2];
-+			static volatile SInt32 told[3];
++			static volatile SInt32 told[4];
  			shareable = true;
  			if (OSIncrementAtomic(&told[kind]) < 8) {
  				IOLog("SWEET GPU: surface %u of %s (%ux%u fmt %#x bpe %u bpr %u) shared (sweetgpu_share bit %u), rows %u\n",
  				    s->id, s->creator[0] ? s->creator : "?", s->width, s->height, s->pixelFormat,
 -				    s->bytesPerElement, s->bytesPerRow, kind == 0 ? 1u : 2u, rowBytes);
-+				    s->bytesPerElement, s->bytesPerRow, kind == 0 ? 1u : (kind == 1 ? 2u : 4u), rowBytes);
++				    s->bytesPerElement, s->bytesPerRow, kind == 0 ? 1u : (1u << kind), rowBytes);
  			}
  		}
  	}
