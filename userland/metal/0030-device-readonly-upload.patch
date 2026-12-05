@@ -1,0 +1,446 @@
+Subject: metal 0030: read-only `device` buffers at unaligned offsets served as an aligned copy (boot-arg sweetmetal_devupload=1)
+
+chronod's widgets were refused 62 times in 0197a: "buffer 1 of mask__vertex / path_exterior_vertex is bound at
+offset N ... `device` ... cannot be, because the shader may write it" (buffer_offset_ok). With
+sweetmetal_devupload=1 such a buffer is served when the shader never writes it: ssbo_write_mask scans the
+stage's NIR (once, at pipeline creation, beside ubo_read_bounds) for store_ssbo / ssbo_atomic(_swap) by their
+immediate binding; a non-constant binding, a slot past 31, any other SSBO or global store/atomic, or a store,
+copy or atomic through a deref that may be SSBO or global memory marks every slot written. air.read_write
+metadata is not used (a non-const `device T *` carries it unwritten). Served = [offset, end) of the buffer,
+1 byte to 1 MiB, copied with u_upload_data into a per-device uploader made on first use with
+PIPE_BIND_SHADER_BUFFER and aligned to ssbo_offset_align, and bound as the shader buffer at the upload's
+offset, not writable. Written buffers, unmapped buffers, empty or over-1 MiB ranges keep the refusal and its
+words (over 1 MiB also logs the size). The first 8 served are logged: shader, buffer index, offset, bytes.
+Hazard (stated at device_upload_ok): the copy is taken from the CPU mapping at encode time, so GPU writes to
+that buffer earlier in the same command buffer are missed -- the same as freedreno's user_buffer upload of an
+unaligned `constant` buffer. Off: unchanged.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 3e3cb55..ae7751b 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -62,6 +62,7 @@
+ #include "util/u_gen_mipmap.h"   /* 0021: rwa_texture_gen_mipmap */
+ #include "util/u_sampler.h"
+ #include "util/u_debug.h"
++#include "util/u_upload_mgr.h"   /* 0030: device_upload */
+ 
+ /* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
+  * waited for is not a result, and on this GPU one timeout wedges the core for the rest
+@@ -143,6 +144,12 @@ struct rwa_device {
+     * when set; and, with passlog on, what that path was asked for in the interval */
+    bool ubo_whole;
+    uint64_t ubo_user_binds, ubo_user_bytes, ubo_user_unknown;
++
++   /* 0030 (boot-arg sweetmetal_devupload=1): the uploader that holds copies of read-only
++    * `device` buffers bound at offsets this GPU cannot fetch from (device_upload_ok), made
++    * on first use with PIPE_BIND_SHADER_BUFFER rather than borrowing stream_uploader,
++    * whose bind flags are the driver's choice */
++   struct u_upload_mgr *ssbo_upload;
+ };
+ 
+ /*
+@@ -224,6 +231,70 @@ ubo_read_bounds(const nir_shader *nir, uint32_t bound[PIPE_MAX_CONSTANT_BUFFERS]
+    ralloc_free(s);
+ }
+ 
++/*
++ * 0030: WHICH SHADER BUFFERS A SHADER MAY WRITE, by Gallium slot: bit n set when anything in
++ * the NIR can store to or do an atomic on SSBO n. The frontend emits every access to a
++ * `device` pointer as load_ssbo / store_ssbo / ssbo_atomic(_swap) with an immediate binding
++ * (air_to_nir.c air_load_ptr/air_store_ptr, air_intrinsics.c), so the index is read off the
++ * instruction. Anything this cannot pin to one slot -- a binding that is not a constant, a
++ * slot past 31, any other intrinsic that writes an SSBO or global memory, a store, copy or
++ * atomic through a deref that may be SSBO or global memory -- makes EVERY slot "may write".
++ * The metadata's air.read_write is NOT used: a `device T *` without `const` carries it
++ * whether or not the function writes through it.
++ */
++#define RWA_SSBO_ALL UINT32_MAX
++
++static uint32_t
++ssbo_write_mask(const nir_shader *nir)
++{
++   uint32_t mask = 0;
++
++   if (!nir)
++      return RWA_SSBO_ALL;
++   nir_foreach_function_impl(impl, (nir_shader *)nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            const char *op = nir_intrinsic_infos[in->intrinsic].name;
++            int index_src = -1;
++
++            switch (in->intrinsic) {
++            case nir_intrinsic_store_ssbo:
++               index_src = 1;
++               break;
++            case nir_intrinsic_ssbo_atomic:
++            case nir_intrinsic_ssbo_atomic_swap:
++               index_src = 0;
++               break;
++            case nir_intrinsic_store_deref:
++            case nir_intrinsic_copy_deref:
++            case nir_intrinsic_deref_atomic:
++            case nir_intrinsic_deref_atomic_swap: {
++               nir_deref_instr *d = nir_src_as_deref(in->src[0]);
++               if (!d || nir_deref_mode_may_be(d, nir_var_mem_ssbo | nir_var_mem_global))
++                  return RWA_SSBO_ALL;
++               continue;
++            }
++            default:
++               if ((strstr(op, "ssbo") || strstr(op, "global")) &&
++                   (strstr(op, "store") || strstr(op, "atomic")))
++                  return RWA_SSBO_ALL;
++               continue;
++            }
++            if (!nir_src_is_const(in->src[index_src]))
++               return RWA_SSBO_ALL;
++            uint64_t slot = nir_src_as_uint(in->src[index_src]);
++            if (slot >= 32)
++               return RWA_SSBO_ALL;
++            mask |= 1u << slot;
++         }
++      }
++   }
++   return mask;
++}
++
+ #ifdef GALLIUM_FREEDRENO
+ /* freedreno_screen.c; set from FD_MESA_DEBUG in fd_screen_create. Declared here rather
+  * than by including freedreno_util.h, which needs freedreno's generated register headers. */
+@@ -390,6 +461,8 @@ struct rwa_compute {
+ 
+    /* 0015: the most the kernel reads of each constant buffer (ubo_read_bounds) */
+    uint32_t ubo_read[PIPE_MAX_CONSTANT_BUFFERS];
++   /* 0030: the shader buffers the kernel may write (ssbo_write_mask) */
++   uint32_t ssbo_written;
+ 
+    /* One compiled state, not a cache. The threadgroup size is a dispatch argument in
+     * Metal and a shader constant to both Gallium drivers here, so the state belongs to
+@@ -784,6 +857,8 @@ rwa_device_close(struct rwa_device *device)
+       return;
+    if (device->default_sampler)
+       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
++   if (device->ssbo_upload)
++      u_upload_destroy(device->ssbo_upload);   /* 0030 */
+    device->pipe->destroy(device->pipe);
+    device->screen->destroy(device->screen);
+    free(device);
+@@ -2712,10 +2787,57 @@ argbuf_forget_all(struct rwa_buffer *dest)
+  * an SSBO, so the copy that serves a UBO would take the writes with it when it was thrown
+  * away, and Gallium has no user_buffer on a shader buffer for that very reason.
+  */
++/*
++ * 0030: boot-arg sweetmetal_devupload=1 serves a `device` buffer at such an offset when the
++ * shader never writes it (ssbo_write_mask), the way a `constant` one is served: a copy of
++ * what is left of the buffer after the offset, at most 1 MiB, in an aligned upload buffer
++ * that is bound instead (bind_stage). chronod's widgets were refused 62 times in 0197a
++ * (mask__vertex, path_exterior_vertex). A shader that may write the buffer, a buffer with no
++ * CPU mapping, an empty or a larger range keeps the refusal and its words.
++ *
++ * THE HAZARD, which the `constant` path has too: the copy is taken from the CPU's view of
++ * the buffer when the draw is encoded. Anything the GPU writes into that buffer earlier in
++ * the same command buffer and has not finished writing (or that the CPU has not yet seen)
++ * is missed; the copy holds the bytes as they were. freedreno's user_buffer upload for an
++ * unaligned constant buffer (u_upload_data) reads the same mapping at the same moment.
++ */
++#define RWA_DEVUPLOAD_MAX (1u << 20)
++
++static bool
++devupload_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      on = bootarg_on("sweetmetal_devupload=");
++      fprintf(stderr, "libredwoodair: device buffers at unaligned offsets: %s\n",
++              on ? "a read-only one is served as a copy (boot-arg sweetmetal_devupload=1)"
++                 : "refused (sweetmetal_devupload=1 serves read-only ones as a copy)");
++   }
++   return on != 0;
++}
++
++static bool
++device_upload_ok(const struct air_resource *r, const struct rwa_buffer *b, size_t offset,
++                 uint32_t ssbo_written, const char *name)
++{
++   if (!devupload_on() || r->index >= 32 || (ssbo_written & (1u << r->index)) || !b->map ||
++       offset >= b->size)
++      return false;
++   if (b->size - offset > RWA_DEVUPLOAD_MAX) {
++      static int told;
++      if (told++ < 8)
++         fprintf(stderr, "libredwoodair: devupload: %s buffer %u at offset %zu has %zu bytes "
++                         "after it, over the %u-byte cap: refused\n", name, r->index, offset,
++                 b->size - offset, RWA_DEVUPLOAD_MAX);
++      return false;
++   }
++   return true;
++}
++
+ static int
+ buffer_offset_ok(const struct rwa_device *device, const struct air_resource *r,
+                  const struct rwa_buffer *b, size_t offset, const char *name,
+-                 const char *what, char *why, size_t why_size)
++                 const char *what, uint32_t ssbo_written, char *why, size_t why_size)
+ {
+    if (offset > b->size) {
+       say(why, why_size, "%s is bound at offset %zu of a buffer that holds %zu bytes",
+@@ -2723,7 +2845,8 @@ buffer_offset_ok(const struct rwa_device *device, const struct air_resource *r,
+       return -1;
+    }
+    if (r->kind == AIR_RESOURCE_DEVICE_BUFFER &&
+-       offset % device->ssbo_offset_align != 0) {
++       offset % device->ssbo_offset_align != 0 &&
++       !device_upload_ok(r, b, offset, ssbo_written, name)) {
+       say(why, why_size, "%s is bound at offset %zu, and %s declares it in the `device` "
+                          "address space, whose offsets this GPU fetches in multiples of "
+                          "%u bytes. A `constant` buffer at such an offset is uploaded "
+@@ -2778,7 +2901,7 @@ static int
+ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
+               unsigned table_count, const char *name, struct rwa_buffer **buffer,
+               size_t *offset, struct rwa_texture **texture, struct rwa_sampler **sampler,
+-              char *why, size_t why_size)
++              uint32_t ssbo_written, char *why, size_t why_size)
+ {
+    const char *kind = r->kind == AIR_RESOURCE_SAMPLER   ? "sampler"
+                     : r->kind == AIR_RESOURCE_TEXTURE   ? "texture"
+@@ -2881,8 +3004,8 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
+       snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
+                                    "Metal buffer index %u (member `%s`)", r->argbuf_id,
+                r->argbuf_set, member);
+-      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,
+-                           why_size) != 0)
++      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what,
++                           ssbo_written, why, why_size) != 0)
+          return -1;
+       if (buffer)
+          *buffer = sl->buffer;
+@@ -3178,6 +3301,7 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+ 
+    slot_shapes(compute->nir, compute->slots, compute->compare_sampler);
+    ubo_read_bounds(compute->nir, compute->ubo_read);   /* 0015 */
++   compute->ssbo_written = ssbo_write_mask(compute->nir);   /* 0030 */
+ 
+    compute->caps.static_shared_bytes = compute->info.threadgroup_bytes;
+    compute->caps.max_threads_per_group = device->max_threads_per_group;
+@@ -3646,7 +3770,7 @@ static int
+ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+                const struct rwa_bindings *bindings,
+                const struct rwa_buffer_bind *table, unsigned table_count,
+-               const char *name, char *why, size_t why_size)
++               const char *name, uint32_t ssbo_written, char *why, size_t why_size)
+ {
+    for (unsigned i = 0; i < info->num_resources; i++) {
+       const struct air_resource *r = &info->resources[i];
+@@ -3666,7 +3790,7 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+       bool member = r->argbuf_set != ~0u;
+ 
+       if (member && argbuf_member(r, table, table_count, name, &mbuffer, &moffset,
+-                                  &mtexture, NULL, why, why_size) != 0)
++                                  &mtexture, NULL, ssbo_written, why, why_size) != 0)
+          return -1;
+ 
+       switch (r->kind) {
+@@ -3693,7 +3817,8 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+                                      why_size) != 0)
+                return -1;
+             snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
+-            if (buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size) != 0)
++            if (buffer_offset_ok(b->device, r, b, moffset, name, what, ssbo_written, why,
++                                 why_size) != 0)
+                return -1;
+          }
+          /* `r->size` is air.buffer_size, which a member never carries: the frontend
+@@ -3804,12 +3929,13 @@ struct rwa_bound {
+  * sampler's two state objects is bound.
+  */
+ static int
+-bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+-           const struct air_shader_info *info, void **own_sampler,
+-           const bool *compare_sampler, const uint32_t *ubo_read,
+-           const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
+-           unsigned table_count, const char *name, struct rwa_bound *bound, char *why,
+-           size_t why_size)
++bind_stage_inner(struct rwa_device *device, enum pipe_shader_type stage,
++                 const struct air_shader_info *info, void **own_sampler,
++                 const bool *compare_sampler, const uint32_t *ubo_read,
++                 uint32_t ssbo_written, struct pipe_resource **uploaded,
++                 const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
++                 unsigned table_count, const char *name, struct rwa_bound *bound, char *why,
++                 size_t why_size)
+ {
+    struct pipe_context *pipe = device->pipe;
+ 
+@@ -3847,8 +3973,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+        * could disagree with itself.
+        */
+       if (r->argbuf_set != ~0u) {
+-         if (argbuf_member(r, table, table_count, name, &b, &boffset, &t, &sm, why,
+-                           why_size) != 0)
++         if (argbuf_member(r, table, table_count, name, &b, &boffset, &t, &sm,
++                           ssbo_written, why, why_size) != 0)
+             return -1;
+       } else {
+          switch (r->kind) {
+@@ -3891,6 +4017,46 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+          sb[r->index].buffer_offset = (unsigned)boffset;
+          sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
+          num_ssbo = MAX2(num_ssbo, r->index + 1);
++         if (boffset % device->ssbo_offset_align != 0) {
++            /* 0030: only reached when device_upload_ok said yes (check_bindings and
++             * argbuf_member judged it with the same inputs): the shader never writes this
++             * buffer, it is mapped, and what is left after the offset is 1..1 MiB. The copy
++             * is bound in its place, at an aligned offset of an upload buffer; see the
++             * hazard at device_upload_ok. Not marked writable: nothing writes it. */
++            size_t left = b->size - boffset;
++            unsigned at = 0;
++            struct pipe_resource *copy = NULL;
++
++            if (!device_upload_ok(r, b, boffset, ssbo_written, name)) {
++               say(why, why_size, "%s: buffer %u at offset %zu was judged servable and is "
++                                  "not any more", name, r->index, boffset);
++               return -1;
++            }
++            if (!device->ssbo_upload)
++               device->ssbo_upload = u_upload_create(pipe, RWA_DEVUPLOAD_MAX,
++                                                     PIPE_BIND_SHADER_BUFFER,
++                                                     PIPE_USAGE_STREAM, 0);
++            if (device->ssbo_upload)
++               u_upload_data(device->ssbo_upload, 0, (unsigned)left,
++                             device->ssbo_offset_align, (const char *)b->map + boffset, &at,
++                             &copy);
++            if (!copy) {
++               say(why, why_size, "%s: no upload buffer for the %zu bytes of buffer %u "
++                                  "after offset %zu", name, left, r->index, boffset);
++               return -1;
++            }
++            pipe_resource_reference(&uploaded[r->index], NULL);
++            uploaded[r->index] = copy;            /* bind_stage gives this back */
++            sb[r->index].buffer = copy;
++            sb[r->index].buffer_offset = at;
++            sb[r->index].buffer_size = (unsigned)left;
++            static int told;
++            if (told++ < 8)
++               fprintf(stderr, "libredwoodair: devupload: %s buffer %u at offset %zu served "
++                               "as a copy of %zu bytes (sweetmetal_devupload=1)\n", name,
++                       r->index, boffset, left);
++            break;
++         }
+          if (r->write)
+             writable |= 1u << r->index;
+          break;
+@@ -4064,6 +4230,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+       num_samplers = MAX2(num_samplers, i + 1);
+    }
+ 
++   if (device->ssbo_upload)
++      u_upload_unmap(device->ssbo_upload);   /* 0030: a no-op when mapped persistently */
+    if (num_ssbo)
+       pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+    if (num_views)
+@@ -4080,6 +4248,25 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+    return 0;
+ }
+ 
++/* 0030: bind_stage_inner, and then this library's references to the copies it uploaded
++ * given back whatever happened: the context took its own in set_shader_buffers. */
++static int
++bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
++           const struct air_shader_info *info, void **own_sampler,
++           const bool *compare_sampler, const uint32_t *ubo_read, uint32_t ssbo_written,
++           const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
++           unsigned table_count, const char *name, struct rwa_bound *bound, char *why,
++           size_t why_size)
++{
++   struct pipe_resource *uploaded[PIPE_MAX_SHADER_BUFFERS] = { 0 };
++   int rc = bind_stage_inner(device, stage, info, own_sampler, compare_sampler, ubo_read,
++                             ssbo_written, uploaded, bindings, table, table_count, name,
++                             bound, why, why_size);
++   for (unsigned i = 0; i < PIPE_MAX_SHADER_BUFFERS; i++)
++      pipe_resource_reference(&uploaded[i], NULL);
++   return rc;
++}
++
+ /* Take back the views, images and samplers once the fence is in, which is why it can be
+  * done at all: the caller's next call may be rwa_texture_destroy or rwa_sampler_destroy,
+  * and a Gallium context that still holds a sampler state is holding a pointer the next
+@@ -4166,7 +4353,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+     * The same check, in the same words, guards a draw's stages -- check_bindings.
+     */
+    if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
+-                      name, why, why_size) != 0)
++                      name, compute->ssbo_written, why, why_size) != 0)
+       return -1;
+ 
+    void *cso = compute_state_for(compute, group_size, why, why_size);
+@@ -4181,7 +4368,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
+     */
+    struct rwa_bound bound = { 0 };
+    if (bind_stage(device, PIPE_SHADER_COMPUTE, &compute->info, compute->own_sampler,
+-                  compute->compare_sampler, compute->ubo_read,
++                  compute->compare_sampler, compute->ubo_read, compute->ssbo_written,
+                   bindings, table, table_count, name, &bound, why, why_size) != 0)
+       return -1;
+ 
+@@ -5567,6 +5754,8 @@ struct rwa_render {
+    /* 0015: the most each stage reads of each constant buffer (ubo_read_bounds) */
+    uint32_t frag_ubo_read[PIPE_MAX_CONSTANT_BUFFERS];
+    uint32_t vert_ubo_read[PIPE_MAX_CONSTANT_BUFFERS];
++   /* 0030: the shader buffers each stage may write (ssbo_write_mask) */
++   uint32_t frag_ssbo_written, vert_ssbo_written;
+ 
+    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
+     * compute state there is no threadgroup size to recompile for
+@@ -6770,8 +6959,12 @@ rwa_render_create(struct rwa_device *device,
+    /* 0015: from the translations, before either is compiled (the generated stage reads
+     * no constant buffer and is never bound through bind_stage) */
+    ubo_read_bounds(fs, render->frag_ubo_read);
+-   if (!render->generated_vertex)
++   render->frag_ssbo_written = ssbo_write_mask(fs);                     /* 0030 */
++   render->vert_ssbo_written = RWA_SSBO_ALL;
++   if (!render->generated_vertex) {
+       ubo_read_bounds(vs, render->vert_ubo_read);
++      render->vert_ssbo_written = ssbo_write_mask(vs);
++   }
+    render->fs_cso = make_stage_cso(device, fs, why, why_size);
+    if (!render->fs_cso)
+       goto fail;
+@@ -7637,15 +7830,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+ 
+    /* Everything each stage declares has to be bound, the same check a dispatch makes. */
+    if (check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+-                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
+-                      why_size) != 0)
++                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
++                      render->frag_ssbo_written, why, why_size) != 0)
+       return -1;
+    const char *vname = NULL;
+    if (!render->generated_vertex) {
+       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
+       if (check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+-                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
+-                         why_size) != 0)
++                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
++                         render->vert_ssbo_written, why, why_size) != 0)
+          return -1;
+    }
+ 
+@@ -7806,13 +7999,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+    int rc = -1;
+    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
+-                  render->frag_compare_sampler, render->frag_ubo_read,
++                  render->frag_compare_sampler, render->frag_ubo_read, render->frag_ssbo_written,
+                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
+                   fname, &fbound, why, why_size) != 0)
+       goto unbind;
+    if (!render->generated_vertex &&
+        bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
+-                  render->vert_compare_sampler, render->vert_ubo_read,
++                  render->vert_compare_sampler, render->vert_ubo_read, render->vert_ssbo_written,
+                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
+                   &vbound, why, why_size) != 0)
+       goto unbind;
