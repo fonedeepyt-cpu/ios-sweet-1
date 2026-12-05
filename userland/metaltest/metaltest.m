@@ -36,6 +36,7 @@ static const char *kShaderSource =
 	"fragment float4 fs_color(VOut in [[stage_in]], constant float4 &c [[buffer(0)]]) { return c; }\n"
 	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
 	"  constexpr sampler s(filter::nearest, address::clamp_to_edge); return t.sample(s, in.uv); }\n"
+	"fragment float4 fs_fwidth(VOut in [[stage_in]]) { return float4(fwidth(in.uv.x * 64.0) * 0.5, 0.0, 0.0, 1.0); }\n"
 	"kernel void k_double(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i * 2; }\n";
 
 static id<MTLDevice> g_dev;
@@ -1037,6 +1038,64 @@ t24(void)
 }
 
 /*
+ * 25: fwidth where a 2x2 pixel quad straddles two triangles. fs_fwidth returns fwidth(u * 64) / 2,
+ * 0.5 on every pixel of the full-target strip, whose two triangles share the diagonal x == y.
+ * A GPU that runs no helper invocations reads a dead lane for the quads on that diagonal, so the
+ * fault is a line along it and nowhere else: the dashed lines on CoreAnimation's rounded
+ * rectangles (LINES_TRIAGE-2026-12-04.md, metal 0027). Every pixel is checked.
+ */
+static int
+t25(void)
+{
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> p = makePipe(@"fs_fwidth", MTLPixelFormatInvalid, NO);
+	if (!p) {
+		return g_pr;
+	}
+	id<MTLTexture> t = newTarget();
+	id<MTLCommandBuffer> cb = t ? [g_q commandBuffer] : nil;
+	id<MTLRenderCommandEncoder> e = cb ? beginPass(cb, t, MTLClearColorMake(0, 0, 1, 1), nil) : nil;
+	if (!e) {
+		return fail("render encoder nil");
+	}
+	[e setRenderPipelineState:p];
+	if (!draw(e, kQuad, 4, MTLPrimitiveTypeTriangleStrip, NULL, 0.0f)) {
+		return R_FAIL;
+	}
+	[e endEncoding];
+	if (!finish(cb, "fwidth quad")) {
+		return R_FAIL;
+	}
+	static uint8_t px[W * H * 4];
+	readTex(t, px, W, H);
+	int bad = 0, diag = 0, fx = -1, fy = -1;
+	unsigned fb = 0, fg = 0, fr = 0;
+	for (int y = 0; y < H; y++) {
+		for (int x = 0; x < W; x++) {
+			const uint8_t *q = px + ((size_t)y * W + (size_t)x) * 4;   /* BGRA */
+			int d = (int)q[2] - 128;
+			if (d >= -2 && d <= 2 && q[1] == 0 && q[0] == 0) {
+				continue;
+			}
+			if (bad++ == 0) {
+				fx = x, fy = y, fb = q[0], fg = q[1], fr = q[2];
+			}
+			if (x - y >= -2 && x - y <= 2) {
+				diag++;
+			}
+		}
+	}
+	if (bad) {
+		return fail("%d of %d px wrong, %d of them within 2 px of the diagonal; first (%d,%d) BGRA %u,%u,%u "
+			"want 0,0,128", bad, W * H, diag, fx, fy, fb, fg, fr);
+	}
+	note("all %d px R 128 (fwidth 1), the diagonal included", W * H);
+	return R_PASS;
+}
+
+/*
  * -setScissorRect: then a full-target quad: inside the rectangle the draw colour, everywhere
  * else the pass's clear colour, every pixel checked. The rectangle is off-centre in both axes
  * so that a y measured from the bottom (rows 48..59 here) or swapped axes cannot pass, and
@@ -1196,6 +1255,7 @@ main(int argc, char **argv)
 		{ "CA quad lph", t18, 30 }, { "CA quad lpf", t19, 30 }, { "scissor rect", t20, 10 },
 		{ "64 draws, one commit", t21, 10 }, { "CA std_vert0_lpf + fs_color", t22, 30 },
 		{ "CA fixed_vert_lph_spc + fs_color", t23, 30 }, { "CA fixed_vert_lpf_spc + fs_color", t24, 30 },
+		{ "fwidth across a triangle edge", t25, 10 },
 	};
 	int counts[3];
 	int tmo_in_row;

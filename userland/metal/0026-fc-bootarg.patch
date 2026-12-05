@@ -1,0 +1,414 @@
+Subject: metal 0026: log and force function constants as the app sets them (boot-arg sweetmetal_fc=)
+
+QuartzCore sets its function constants on MTLFunctionConstantValues and calls
+-[_MTLLibrary newFunctionWithDescriptor:error:]; MTLCompilerService folds them into the AIR,
+so pipeline creation never sees one. sweetmetal_fc=log logs each distinct function + value
+set once; sweetmetal_fc=NAME:V,... also stores V for every setConstantValue:type:withName:
+of NAME (bool/char/short/int scalars). Absent: nothing is installed. Default off.
+
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -97,6 +97,7 @@
+ #include <dlfcn.h>
+ #include <mach-o/loader.h>
+ #include <mach/mach.h>
++#include <ctype.h>
+ #include <pthread.h>
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+@@ -505,6 +506,8 @@
+ /* and the one method this driver installs into Metal's own function class, whose reason
+  * is a measurement and is written where it is done (the end of this file) */
+ static void ensure_function_encoder(void);
++/* 0026: the function-constant hooks of boot-arg sweetmetal_fc= (end of this file) */
++static void ensure_fc_hooks(void);
+ 
+ static void
+ rw_print(const char *fmt, ...)
+@@ -994,6 +997,7 @@
+ 	 * installed here for the same reason the protocol is declared here, and the whole of
+ 	 * why it is installed at all is at the end of this file. */
+ 	ensure_function_encoder();
++	ensure_fc_hooks();   /* 0026 */
+ }
+ 
+ /* One request of this port's own gpu client, shaped like the msm ioctl it stands for
+@@ -9446,4 +9450,378 @@
+ 			    (IMP)rw_function_argument_encoder, "@@:Q");
+ 	class_replaceMethod(fn, sel_getUid("newArgumentEncoderWithBufferIndex:reflection:"),
+ 			    (IMP)rw_function_argument_encoder_reflection, "@@:Q^@");
++}
++
++/*
++ * 0026: function constants as the app sets them (boot-arg sweetmetal_fc=).
++ *
++ * No function constant ever reaches this driver. QuartzCore fills an
++ * MTLFunctionConstantValues with -setConstantValue:type:withName: and asks
++ * -[_MTLLibrary newFunctionWithDescriptor:error:] for the function; Metal has
++ * MTLCompilerService fold the values into the AIR (RESEARCH_LEDGER 2026-11-21; the phone
++ * runs MTLCompilerService before CA draws), so the bitcode pipeline creation gets has no
++ * constants left. A constant can only be seen, or changed, before that call -- here.
++ *
++ *   sweetmetal_fc=log         log, once per distinct function and value set, the constants
++ *                             a function descriptor carries
++ *   sweetmetal_fc=NAME:V,...  the same, and every -setConstantValue:type:withName: of NAME
++ *                             stores V instead (bool, char, short and int scalars only)
++ *
++ * Absent (the default): nothing is installed and Metal's methods are untouched. When
++ * present, two methods are replaced for the whole process -- the setter of Metal's
++ * MTLFunctionConstantValuesInternal and -[_MTLLibrary newFunctionWithDescriptor:error:],
++ * the one entry QuartzCore uses (its selector strings) -- and both call the original.
++ * Functions asked for through another entry are forced but not logged.
++ */
++#define RW_FC_KEY "sweetmetal_fc="
++#define RW_FC_MAX_FORCED 8
++#define RW_FC_MAX_LOGGED 1024
++#define RW_FC_CHUNK 400
++
++static struct {
++	char name[64];
++	long value;
++	int said;
++} rw_fc_forced[RW_FC_MAX_FORCED];
++static unsigned rw_fc_num_forced;
++
++static void (*rw_fc_set_original)(id, SEL, const void *, NSUInteger, id);
++static id (*rw_fc_new_function_original)(id, SEL, id, NSError **);
++
++/* Reads sweetmetal_fc= into rw_fc_forced. False when the boot-arg is absent. */
++static bool
++rw_fc_parse(void)
++{
++	char args[1024] = "";
++	char list[256];
++	size_t size = sizeof(args) - 1;
++	const char *at = NULL;
++	size_t len;
++	char *entry, *next;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++		for (at = args; (at = strstr(at, RW_FC_KEY)) != NULL; at += strlen(RW_FC_KEY)) {
++			if (at == args || at[-1] == ' ') {
++				break;
++			}
++		}
++	}
++	if (at == NULL) {
++		return false;
++	}
++	at += strlen(RW_FC_KEY);
++	len = strcspn(at, " ");
++	if (len >= sizeof(list)) {
++		len = sizeof(list) - 1;
++	}
++	memcpy(list, at, len);
++	list[len] = '\0';
++	if (strcmp(list, "log") == 0) {
++		return true;
++	}
++	for (entry = list; entry != NULL && *entry != '\0'; entry = next) {
++		char *colon, *end;
++		long value;
++
++		next = strchr(entry, ',');
++		if (next != NULL) {
++			*next++ = '\0';
++		}
++		colon = strchr(entry, ':');
++		if (colon == NULL || colon == entry ||
++		    (size_t)(colon - entry) >= sizeof(rw_fc_forced[0].name)) {
++			rw_print("function constants: boot-arg entry '%s' ignored "
++			         "(want NAME:VALUE)\n", entry);
++			continue;
++		}
++		value = strtol(colon + 1, &end, 0);
++		if (end == colon + 1 || *end != '\0') {
++			rw_print("function constants: boot-arg entry '%s' ignored "
++			         "(VALUE is not a number)\n", entry);
++			continue;
++		}
++		if (rw_fc_num_forced == RW_FC_MAX_FORCED) {
++			rw_print("function constants: more than %d forced; '%s' ignored\n",
++			         RW_FC_MAX_FORCED, entry);
++			continue;
++		}
++		memcpy(rw_fc_forced[rw_fc_num_forced].name, entry, (size_t)(colon - entry));
++		rw_fc_forced[rw_fc_num_forced].name[colon - entry] = '\0';
++		rw_fc_forced[rw_fc_num_forced].value = value;
++		rw_fc_num_forced++;
++	}
++	return true;
++}
++
++static size_t
++rw_fc_scalar_size(NSUInteger type)
++{
++	switch (type) {
++	case MTLDataTypeBool:
++	case MTLDataTypeChar:
++	case MTLDataTypeUChar:
++		return 1;
++	case MTLDataTypeShort:
++	case MTLDataTypeUShort:
++		return 2;
++	case MTLDataTypeInt:
++	case MTLDataTypeUInt:
++		return 4;
++	default:
++		return 0;
++	}
++}
++
++static long
++rw_fc_read(const void *value, size_t size)
++{
++	switch (size) {
++	case 1:
++		return *(const uint8_t *)value;
++	case 2:
++		return *(const uint16_t *)value;
++	default:
++		return *(const uint32_t *)value;
++	}
++}
++
++static void
++rw_fc_set(id self, SEL cmd, const void *value, NSUInteger type, id name)
++{
++	union {
++		uint8_t u8;
++		uint16_t u16;
++		uint32_t u32;
++	} forced;
++	const char *n = [name isKindOfClass:[NSString class]] ? [name UTF8String] : NULL;
++
++	for (unsigned i = 0; n != NULL && value != NULL && i < rw_fc_num_forced; i++) {
++		size_t size;
++
++		if (strcmp(n, rw_fc_forced[i].name) != 0) {
++			continue;
++		}
++		size = rw_fc_scalar_size(type);
++		if (size == 0) {
++			if (__atomic_exchange_n(&rw_fc_forced[i].said, 1, __ATOMIC_RELAXED) == 0) {
++				rw_print("function constant %s: type %lu is not a scalar this "
++				         "boot-arg forces; left as set\n", n, (unsigned long)type);
++			}
++			break;
++		}
++		if (__atomic_exchange_n(&rw_fc_forced[i].said, 1, __ATOMIC_RELAXED) == 0) {
++			rw_print("function constant %s: forced to %ld (the app set %ld, type %lu); "
++			         "said once\n", n, rw_fc_forced[i].value, rw_fc_read(value, size),
++			         (unsigned long)type);
++		}
++		forced.u32 = 0;
++		if (size == 1) {
++			forced.u8 = (uint8_t)rw_fc_forced[i].value;
++		} else if (size == 2) {
++			forced.u16 = (uint16_t)rw_fc_forced[i].value;
++		} else {
++			forced.u32 = (uint32_t)rw_fc_forced[i].value;
++		}
++		value = &forced;
++		break;
++	}
++	rw_fc_set_original(self, cmd, value, type, name);
++}
++
++/*
++ * Metal's -description of the values (macOS 15: lines "name: N; type: T; value: (V)",
++ * also "index: I; ...") made into "N=V N=V ..."; a description without such lines is
++ * kept whole, whitespace collapsed and the object's address dropped, so the log still
++ * says something and equal value sets still compare equal.
++ */
++static void
++rw_fc_compact(const char *d, char *out, size_t cap)
++{
++	size_t o = 0;
++	const char *p = d;
++
++	out[0] = '\0';
++	for (;;) {
++		const char *name = strstr(p, "name: ");
++		const char *index = strstr(p, "index: ");
++		const char *id, *value, *close;
++		size_t len;
++
++		if (name == NULL || (index != NULL && index < name)) {
++			name = index;
++			if (name == NULL) {
++				break;
++			}
++			id = name + strlen("index: ");
++		} else {
++			id = name + strlen("name: ");
++		}
++		len = strcspn(id, ";\n");
++		value = strstr(id, "value: (");
++		if (value == NULL) {
++			break;
++		}
++		value += strlen("value: (");
++		close = strchr(value, ')');
++		if (close == NULL) {
++			break;
++		}
++		if (o + len + 2 < cap) {
++			memcpy(out + o, id, len);
++			o += len;
++			out[o++] = '=';
++		}
++		for (const char *c = value; c < close && o + 2 < cap; c++) {
++			if (*c != ' ') {
++				out[o++] = *c;
++			}
++		}
++		if (o + 1 < cap) {
++			out[o++] = ' ';
++		}
++		out[o] = '\0';
++		p = close + 1;
++	}
++	if (o > 0) {
++		out[o - 1] = '\0';   /* the last space */
++		return;
++	}
++	/* no constant lines: the whole text, without "<Class: 0x...>" */
++	if (d[0] == '<' && strchr(d, '>') != NULL) {
++		d = strchr(d, '>') + 1;
++	}
++	for (int space = 1; *d != '\0' && o + 1 < cap; d++) {
++		if (isspace((unsigned char)*d)) {
++			if (!space) {
++				out[o++] = ' ';
++			}
++			space = 1;
++		} else {
++			out[o++] = *d;
++			space = 0;
++		}
++	}
++	out[o] = '\0';
+ }
++
++static void
++rw_fc_log(id descriptor)
++{
++	static NSMutableSet *seen;
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	static int full_said;
++	char text[2048];
++	const char *fn;
++	id values;
++	NSString *key;
++	unsigned number;
++	size_t len, at;
++
++	@autoreleasepool {
++		fn = [[descriptor name] UTF8String];
++		values = [descriptor constantValues];
++		if (fn == NULL) {
++			fn = "(no name)";
++		}
++		if (values != nil) {
++			rw_fc_compact([[values description] UTF8String], text, sizeof(text));
++		} else {
++			snprintf(text, sizeof(text), "(no constant values)");
++		}
++		key = [NSString stringWithFormat:@"%s %s", fn, text];
++
++		pthread_mutex_lock(&lock);
++		if (seen == nil) {
++			seen = [[NSMutableSet alloc] init];
++		}
++		if ([seen containsObject:key]) {
++			pthread_mutex_unlock(&lock);
++			return;
++		}
++		if ([seen count] >= RW_FC_MAX_LOGGED) {
++			pthread_mutex_unlock(&lock);
++			if (__atomic_exchange_n(&full_said, 1, __ATOMIC_RELAXED) == 0) {
++				rw_print("function constants: %d value sets logged, no more\n",
++				         RW_FC_MAX_LOGGED);
++			}
++			return;
++		}
++		[seen addObject:key];
++		number = (unsigned)[seen count];
++		pthread_mutex_unlock(&lock);
++
++		/* in pieces of at most RW_FC_CHUNK bytes, cut at a space, so no line is long */
++		len = strlen(text);
++		at = 0;
++		for (unsigned part = 1; at < len || part == 1; part++) {
++			size_t n = len - at;
++
++			if (n > RW_FC_CHUNK) {
++				n = RW_FC_CHUNK;
++				while (n > 1 && text[at + n] != ' ') {
++					n--;
++				}
++				if (n == 1) {
++					n = RW_FC_CHUNK;
++				}
++			}
++			rw_print("fc #%u %s part %u: %.*s\n", number, fn, part, (int)n, text + at);
++			at += n;
++			while (at < len && text[at] == ' ') {
++				at++;
++			}
++		}
++	}
++}
++
++static id
++rw_fc_new_function(id self, SEL cmd, id descriptor, NSError **error)
++{
++	rw_fc_log(descriptor);
++	return rw_fc_new_function_original(self, cmd, descriptor, error);
++}
++
++/* Replaces SEL on CLS (adding it there if CLS only inherits it) and returns the
++ * implementation that was in effect, or NULL when CLS does not answer SEL at all. */
++static IMP
++rw_fc_replace(Class cls, SEL sel, IMP imp)
++{
++	Method m = cls != Nil ? class_getInstanceMethod(cls, sel) : NULL;
++	IMP old;
++
++	if (m == NULL) {
++		return NULL;
++	}
++	old = method_getImplementation(m);
++	class_replaceMethod(cls, sel, imp, method_getTypeEncoding(m));
++	return old;
++}
++
++static void
++ensure_fc_hooks(void)
++{
++	static dispatch_once_t once;
++
++	dispatch_once(&once, ^{
++		Class values = objc_lookUpClass("MTLFunctionConstantValuesInternal");
++		Class library = objc_lookUpClass("_MTLLibrary");
++
++		if (!rw_fc_parse()) {
++			return;
++		}
++		rw_fc_set_original = (void (*)(id, SEL, const void *, NSUInteger, id))
++		    rw_fc_replace(values, sel_getUid("setConstantValue:type:withName:"),
++				  (IMP)rw_fc_set);
++		rw_fc_new_function_original = (id (*)(id, SEL, id, NSError **))
++		    rw_fc_replace(library, sel_getUid("newFunctionWithDescriptor:error:"),
++				  (IMP)rw_fc_new_function);
++		rw_print("function constants (boot-arg sweetmetal_fc=): %u forced, setter %s, "
++		         "newFunctionWithDescriptor:error: %s\n", rw_fc_num_forced,
++		         rw_fc_set_original != NULL ? "hooked" : "NOT FOUND",
++		         rw_fc_new_function_original != NULL ? "logged" : "NOT FOUND");
++		for (unsigned i = 0; i < rw_fc_num_forced; i++) {
++			rw_print("function constants: %s := %ld\n", rw_fc_forced[i].name,
++			         rw_fc_forced[i].value);
++		}
++	});
++}

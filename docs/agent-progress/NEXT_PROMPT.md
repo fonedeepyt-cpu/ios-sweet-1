@@ -1,24 +1,23 @@
-# Next: lines, slice 2 - capture CA's real shader inputs (plug-in flag), then host replay
+# Next: pick the next graphics fault (lines are fixed); close 0027 with warm + stress
 
-State 2026-12-04 (details: `LINES_TRIAGE-2026-12-04.md`, `VISIBLE_FAULTS-2026-12-04.md`, TEST_LOG last row):
-- Phone root = `b2-0189.raw` + AirFair sync bundles disabled (0194; rollback `grow-test.raw`). Kernel 0181. Image 0194
-  (scale 2, Metal). Boot-args ~600 of 607 chars (base args: TEST_LOG 0194 / git show a2aede4:docs/agent-progress/NEXT_PROMPT.md).
-- Host triage done: CA draws everything with the `fixed_frag_lph_cph` uber-shader. Its edge/corner coverage code
-  (image functions 9/10/11) compiles to sane ir3 (divergent `fwidth` flattened; no discard; no `(eq)`). No fragment
-  coverage bug found. Not examined: vertex stage seams (`fixed_vert_lph_spc` f16), real FC values, dither inputs.
-- Side finding (perf, host only): FCs are not folded, every variant compiles the full uber-shader (23k instr, 48 regs).
+State 2026-12-05 (details: TEST_LOG last section, RESEARCH_LEDGER last two rows, LINES_TRIAGE 2026-12-05 section):
+- Phone root = `b2-0189.raw` + payload metal 0026 (FC log/force hooks, `sweetmetal_fc=`) + 0027 (helper
+  invocations, `sweetmetal_nohelper=1` = old path) + metaltest 25 (rollback `grow-test.raw`). Kernel 0181, scale 2.
+- Boot images `shim/out/shim-boot-0196a.img` (base + `sweetmetal_fc=log`), `-0196b` (nohelper), `-0196c` (no noise
+  tex). Base args = 0196a minus `sweetmetal_fc=log` (TEST_LOG 0196a row); 579-601 of 607 chars.
+- Dashed lines: FIXED (user, 0196a; back with `sweetmetal_nohelper=1`, 0196b). metaltest 25 catches the fault
+  with no camera (125 px wrong on the diagonal when off, 0 when on). Blur dots: not seen since (inference: same fault).
+- `sweetgpu_reboot=600` is enough for a user check; `sweetnull=backboardd,SpringBoard,metaltest` puts metaltest
+  in the log (replaces `sweetfreeze_names`, iPhone Storage is fixed).
+- Flash note: after every userdata flash (3 of 3) the recovery hop wedges USB; the user holds Power+Vol-down.
 
-Proposed slice (one metal build, one flash of the root). Flash of `b2-0189.raw` + this payload via
-`tools/metal-flash-test.sh`: APPROVED by the user on 2026-12-04 for this slice (previous session). CLAUDE.md wants the
-confirmation in the current session: re-confirm in one line just before flashing (product `sweet`, rollback image
-present, rung stated).
-1. Plug-in boot-arg `sweetmetal_fc=<idx:val,...>` forcing function constants at pipeline creation (bisect tool), and
-   a once-per-label log of every set FC value (lets the host compile the exact variants).
-2. On the phone, with `sweetshot*` args removed for room: A = base; B = `sweetmetal_fc=22:0` (no dither noise texture).
-   User checks blur dots and dashed edges. Dots gone in B -> dither (`noise_scale` 2-byte buffer 5 / noise texture).
-3. With the logged FCs: host `AIR_FC` compile of the rounded-rect variant; if still clean, capture vertex data next.
-Parallel option (host only, no device): confirm the FC-folding finding on the library path (`air_metal_test`).
+Open, by priority (user report 0196a): 1) PosterBoard: no iOS 16 wallpaper, Collections black (lead: SpringBoard
+surface 525x1137 'RGhA' bpe 8 bpr 4208 refused, needs 128-byte rows, VISIBLE_FAULTS 0191s; user suspects the scale-2
+canvas); 2) no widgets (WidgetExtension 0xDEAD10CC kills, TEST_LOG 0161a: check before blaming the GPU);
+3) rdar:45025538 bar; 4) no sound, no haptics; 5) Files "On My iPhone" (iPhone Storage in Files);
+6) metaltest 04 texture roundtrip failed once (0196c, CPU path, intermittent); 7) 0027 warm + stress
+(job `--runs 20`, one flash) for Definition of done.
+
+Proposed slice (user to choose): investigate 1) in bulk first (kernel surface rule + PosterBoard logs of 0196a,
+haiku scout + opencode online), then one batch build, flag-gated, then boots. Fold 7) into the same flash.
 Stop after each boot; TEST_LOG row; rewrite this file.
-
-Other open items: Collections wallpaper (SpringBoard 'RGhA' bpe 8 rows not 128-aligned); native canvas needs no
-`sweetmetal_async`; Files "On My iPhone"; AegirPoster aborts; rdar bar; sound/haptics.

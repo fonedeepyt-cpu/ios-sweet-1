@@ -47,3 +47,15 @@ the uber-shader compiles; NIR print only with `AIR_NIR_PRINT=1`. A rebuild from 
   (2-byte `setFragmentBytes`) and the noise texture format.
 - L2 dashed edges: needs the real FC set and vertex data of a rounded-rect draw (plug-in capture), then host replay.
 - P1 FC folding: confirm on the library path (host `air_metal_test`), then fold FC globals in the frontend.
+
+## 2026-12-05: cause candidate found (host source; device test 0196)
+- The dashes sit exactly on the mesh's triangle edges (macro photos p3/p4: slice borders, doubled at the corner
+  piece, plus a 45-degree line leaving each corner = the corner quad's diagonal).
+- The AIR path never sets `info.fs.needs_quad_helper_invocations` (no `nir_shader_gather_info`), so ir3 leaves
+  PIXLODENABLE/LODPIXMASK off: no helper invocations, and `fwidth`/implicit-LOD samples read dead lanes in quads
+  a triangle covers in part. The host `ir3_compiler` triage above could not see it: that tool's path is not the
+  library's. Detail: RESEARCH_LEDGER (2026-12-05), `INVESTIGATE_LINES-2026-12-05.md`.
+- Fix: metal 0027 (`finalize_for_gallium` sets the flag by `nir_gather_info.c`'s rules; `sweetmetal_nohelper=1` =
+  old path). Self-test: metaltest 25 (fwidth over a two-triangle strip, all 4096 px checked).
+- P1 (FC folding) is likely moot on the device: MTLCompilerService folds the constants before our compiler sees
+  the bitcode (RESEARCH_LEDGER 2026-12-05). The host-only finding stands for the `AIR_FC` host tool only.

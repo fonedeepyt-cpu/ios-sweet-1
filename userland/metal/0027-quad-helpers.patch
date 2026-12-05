@@ -1,0 +1,136 @@
+Subject: metal 0027: helper invocations for derivatives (boot-arg sweetmetal_nohelper=1 turns them off)
+
+ir3 asks the A6xx for helper invocations (SP_FS_CTRL_REG0 PIXLODENABLE, LODPIXMASK) only when
+info.fs.needs_quad_helper_invocations is set, and only nir_shader_gather_info sets it; it never
+runs on the AIR path. Every fragment shader ran without helpers, so derivatives and implicit-LOD
+samples read dead lanes in 2x2 quads a triangle covers in part: wrong values along triangle edges
+only (the dashed lines on CoreAnimation's rounded rectangles, whose coverage divides by fwidth).
+finalize_for_gallium now sets the flag by nir_gather_info.c's rules. The boot-arg search of 0022
+moves into bootarg_on(), shared by both. metaltest 25 checks fwidth across a triangle edge.
+
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -473,6 +473,94 @@
+    return glsl_count_attribute_slots(type, false);
+ }
+ 
++/*
++ * 0027: helper invocations for derivatives.
++ *
++ * ir3 asks the hardware for helper invocations (SP_FS_CTRL_REG0 PIXLODENABLE and
++ * LODPIXMASK, fd6_program.cc) only when info.fs.needs_quad_helper_invocations is set
++ * (ir3_compiler_nir.c), and only nir_shader_gather_info sets that flag -- which does not
++ * run on this path. So every fragment shader of this library ran without helpers: in a
++ * 2x2 quad that a triangle covers only in part, the lanes outside the triangle were never
++ * started, and a derivative (air.dfdx, air.dfdy, air.fwidth) or a sample with an implicit
++ * level of detail read a dead lane. That is wrong only along triangle edges: the dashed
++ * lines on CoreAnimation's rounded rectangles, whose edge coverage is (1-|c|)/fwidth(c),
++ * run along the slice borders and the corner diagonals of their meshes
++ * (LINES_TRIAGE-2026-12-04.md; metaltest 25 checks it). The flag is set here, on the
++ * shader the driver is handed, by nir_gather_info.c's rules for it. Boot-arg
++ * sweetmetal_nohelper=1 leaves it unset: the behaviour before 0027. Decided once per
++ * process, said once.
++ */
++#include <sys/types.h>
++#include <sys/sysctl.h>
++
++/* Whether boot-arg KEY (spelt with its '=') is given, as a word, with a value starting '1'. */
++static bool
++bootarg_on(const char *key)
++{
++   char args[1024] = "";
++   size_t size = sizeof(args) - 1;
++   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
++      return false;
++   size_t len = strlen(key);
++   for (const char *at = args; (at = strstr(at, key)) != NULL; at += len)
++      if (at == args || at[-1] == ' ')
++         return at[len] == '1';
++   return false;
++}
++
++static bool
++quad_helpers_off(void)
++{
++   static int off = -1;
++   if (off < 0) {
++      off = bootarg_on("sweetmetal_nohelper=");
++      fprintf(stderr, "libredwoodair: helper invocations: %s\n",
++              off ? "OFF, derivatives read dead lanes on triangle edges (boot-arg "
++                    "sweetmetal_nohelper=1)"
++                  : "on for shaders with derivatives or implicit-LOD samples "
++                    "(sweetmetal_nohelper=1 turns them off)");
++   }
++   return off != 0;
++}
++
++/* nir_gather_info.c's rules for needs_quad_helper_invocations, without require_full_quads
++ * (nothing here sets it): a derivative, a quad operation, or an implicit-LOD texture op. */
++static bool
++needs_quad_helpers(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_tex) {
++               if (nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
++                  return true;
++               continue;
++            }
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_ddx:
++            case nir_intrinsic_ddx_fine:
++            case nir_intrinsic_ddx_coarse:
++            case nir_intrinsic_ddy:
++            case nir_intrinsic_ddy_fine:
++            case nir_intrinsic_ddy_coarse:
++            case nir_intrinsic_quad_vote_any:
++            case nir_intrinsic_quad_vote_all:
++            case nir_intrinsic_quad_broadcast:
++            case nir_intrinsic_quad_swap_horizontal:
++            case nir_intrinsic_quad_swap_vertical:
++            case nir_intrinsic_quad_swap_diagonal:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ static void
+ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+ {
+@@ -530,6 +618,10 @@
+     */
+    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
++
++   /* 0027: last, on the shader exactly as the driver gets it */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT && !quad_helpers_off())
++      nir->info.fs.needs_quad_helper_invocations = needs_quad_helpers(nir);
+ }
+ 
+ struct rwa_device *
+@@ -1076,16 +1168,7 @@
+ {
+    static int on = -1;
+    if (on < 0) {
+-      char args[1024] = "";
+-      size_t size = sizeof(args) - 1;
+-      const char *at = NULL;
+-      if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+-         for (at = args; (at = strstr(at, RWA_FC_UNDEF_KEY)) != NULL;
+-              at += strlen(RWA_FC_UNDEF_KEY))
+-            if (at == args || at[-1] == ' ')
+-               break;
+-      }
+-      on = at != NULL && at[strlen(RWA_FC_UNDEF_KEY)] == '1';
++      on = bootarg_on(RWA_FC_UNDEF_KEY);
+       fprintf(stderr, "libredwoodair: function constants: %s\n",
+               on ? "UNDEFINED unless set (boot-arg sweetmetal_fc_undef=1)" :
+                    "every one defined as 0 (sweetmetal_fc_undef=1 leaves them undefined)");

@@ -27,6 +27,12 @@ fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> t [[texture(0)]])
 	return t.sample(s, in.uv);
 }
 
+// t25: fwidth(u * 64) is 1 on every pixel of the full-target quad (u grows by one per pixel in x, not in y)
+fragment float4 fs_fwidth(VOut in [[stage_in]])
+{
+	return float4(fwidth(in.uv.x * 64.0) * 0.5, 0.0, 0.0, 1.0);
+}
+
 kernel void k_double(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]])
 {
 	out[i] = i * 2;

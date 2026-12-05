@@ -11,6 +11,7 @@ Nothing is `verified-working`. Full table: `FEATURE_MATRIX.md`.
 - `partially-working` (real device, `NOTES.md` only): boot to SpringBoard, UFS/HFSX root, CPU-copy display, touch, CoreAnimation on the A618 via Mesa GL, 512 MiB GPU VA.
 - `partially-working` (real device, two boots, `TEST_LOG` 0160s2, 0160w1): GL home screen (SpringBoard, lock screen, Control Centre, Settings, touch; laggy); second boot about 2 min.
 - `partially-working` (real device, one boot, 0160vA): Metal UI renders recognisably (Settings, home, App Library, Control Centre). Faults: respring on app exit, blur dotted pattern, missing glyphs, low frame rate. Self-test 15 of 19 (0160vA).
+- `partially-working` (real device, 0196a/0196b, 2026-12-05): dashed lines on rounded edges, glyphs and animations fixed by metal 0027 (helper invocations for derivatives); off-switch `sweetmetal_nohelper=1` brings them back; metaltest 25/25 (`TEST_LOG.md` last section).
 - `experimental`: Wi-Fi (rungs 1–2 passed; rung 3 result unrecorded), battery.
 - `not-working`: sustained 60 fps (best no-idle run 36 swaps/s; swipe runs are bursts with no per-frame data), 120 Hz, automated screenshots, blur-dismiss stability.
 - Host: `check-patch.py` 151/151 (2026-11-21); `validate-repo.py` fails on known numbering.
