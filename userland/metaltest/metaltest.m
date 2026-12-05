@@ -328,11 +328,29 @@ t04(void)
 	[t replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:in bytesPerRow:W * 4];
 	readTex(t, out, W, H);
 	if (memcmp(in, out, sizeof(in)) != 0) {
+		/* 0196c: "byte 512: wrote 2 read 0", once in three boots. Say how much was wrong,
+		 * whether it was all zero, and whether a second read is right (then the first read
+		 * raced the GPU; if not, the write was lost). */
+		int first = -1, last = -1, bad = 0, zero = 0;
 		for (int i = 0; i < W * H * 4; i++) {
 			if (in[i] != out[i]) {
-				return fail("byte %d: wrote %u read %u", i, in[i], out[i]);
+				if (first < 0) {
+					first = i;
+				}
+				last = i;
+				bad++;
+				zero += out[i] == 0;
 			}
 		}
+		static uint8_t again[W * H * 4];
+		readTex(t, again, W, H);
+		int bad2 = 0;
+		for (int i = 0; i < W * H * 4; i++) {
+			bad2 += in[i] != again[i];
+		}
+		return fail("byte %d: wrote %u read %u; %d bytes wrong (%d of them 0), %d..%d (rows %d..%d); "
+		    "read again: %d wrong", first, in[first], out[first], bad, zero, first, last,
+		    first / (W * 4), last / (W * 4), bad2);
 	}
 	return R_PASS;
 }

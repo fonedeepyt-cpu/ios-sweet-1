@@ -174,7 +174,11 @@ payload() {
 		mkdir -p pay$PREFIX/share/metaltest
 		cp obj/default.metallib pay$PREFIX/share/metaltest/default.metallib
 	fi
-	(cd pay && find . -type f | sort | xargs shasum -a 256)
+	# Plain files for the root (preferences...), kept in git: userland/root-overlay/README.md
+	if [ -d "$REPO/userland/root-overlay" ]; then
+		rsync -r --exclude README.md "$REPO/userland/root-overlay/" pay/
+	fi
+	(cd pay && find . -type f -print0 | sort -z | xargs -0 shasum -a 256)
 }
 
 tools
