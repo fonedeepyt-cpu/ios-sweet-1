@@ -1,0 +1,369 @@
+Subject: metal 0029: a texture layout for -newTextureLayoutWithDescriptor:isHeapOrBufferBacked: (boot-arg sweetmetal_layout=1)
+
+CA::Render::new_mtl_texture_layout is the only sender of -newTextureLayoutWithDescriptor:isHeapOrBufferBacked:NO
+(dsc 20H392). Our nil gave size 0 and 0x0 images: PosterBoard's 0x0 'RGhA' creates, no wallpaper thumbnails
+(0197a). CoreAnimation sends the layout only -size, -alignment, -initializeTextureMemory:,
+-copyFromLinearBytes:linearOffset:linearBytesPerRow:linearBytesPerImage:toTextureMemory:textureSlice:textureLevel:textureRegion:
+(MTLRegion by value; spelling and types from QuartzCore's selector string and MetalTools' MTLToolsTextureLayout)
+and -finalizeTextureMemory:, and reads the memory back as linear rows with the source's own row lengths. So
+RedwoodTextureLayout is the identity: a row goes to the offset it came from; size = sum over mips of
+align(w * bpp, 256) * h + 64 KiB, rounded to 16 KiB; alignment 16384; initialize zeroes size bytes; finalize
+does nothing. Bytes per pixel come from rwd_format_of_metal (the bridge's table; unknown, substituted and
+two-plane formats get nil and a line naming the format). A copy whose last row would end past size copies
+nothing and is logged once. The first 8 layouts and copies are logged. The arithmetic is in redwooddrawable.m
+(rwd_layout_make/rwd_layout_copy) so drawable_test --refusals runs it on any machine. The boot-arg reader of
+0028 becomes rwd_bootarg_is_1, shared by sweetmetal_smallfmt and sweetmetal_layout.
+-deviceLinearReadOnlyTextureAlignmentBytes (copy_image_to_texture) is _MTLDevice's own (limits +0xb0); the
+first layout logs what it answers on the device. Off: nil and the old line, unchanged.
+
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index c658c69..1ebd0e7 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -168,6 +168,26 @@ unsigned rwd_xr_alias_format(unsigned metal_pixel_format);
+ int rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc,
+ 			unsigned *bytes_per_pixel, char *why, size_t why_size);
+ 
++/*
++ * metal 0029 (boot-arg sweetmetal_layout=1, default off): a texture layout for
++ * -newTextureLayoutWithDescriptor:isHeapOrBufferBacked:. The layout is the identity over linear
++ * rows (CoreAnimation reads the memory back with the source's own row lengths); size bounds any
++ * plausible pitch. rwd_texture_layouts: -1 = read the boot-arg on first use; 0/1 forced (tests).
++ */
++struct rwd_layout {
++	unsigned pixel_format, width, height, mips, bytes_per_pixel;
++	uint64_t size;
++};
++extern int rwd_texture_layouts;
++int rwd_texture_layouts_on(void);
++/* 0, or -1 and a sentence naming the format (unknown, substituted or two-plane formats refused) */
++int rwd_layout_make(struct rwd_layout *layout, unsigned pixel_format, unsigned width,
++		    unsigned height, unsigned mips, char *why, size_t why_size);
++/* rows of width x bpp bytes, from src to dst at the same offsets; -1 and nothing written past size */
++int rwd_layout_copy(const struct rwd_layout *layout, const void *src, uint64_t linear_offset,
++		    uint64_t linear_bytes_per_row, void *dst, uint64_t x, uint64_t y,
++		    uint64_t width, uint64_t height, char *why, size_t why_size);
++
+ /*
+  * The whole of -newTextureWithDescriptor:iosurface:plane:, except for making the
+  * Objective-C object.
+diff --git a/userland/src/redwooddrawable.m b/userland/src/redwooddrawable.m
+index 6a5845b..838925e 100644
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -417,29 +417,45 @@
+  */
+ int rwd_small_formats = -1;
+ 
+-#define RWD_SMALLFMT_KEY "sweetmetal_smallfmt="
++/* metal 0029: whether boot-arg `key` (e.g. "sweetmetal_smallfmt=") is 1; shared by the flags here */
++static int
++rwd_bootarg_is_1(const char *key)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	const char *at = NULL;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
++		for (at = args; (at = strstr(at, key)) != NULL; at += strlen(key)) {
++			if (at == args || at[-1] == ' ') {
++				break;
++			}
++		}
++	}
++	return at != NULL && at[strlen(key)] == '1';
++}
+ 
+ static int
+ rwd_small_formats_on(void)
+ {
+ 	if (rwd_small_formats < 0) {
+-		char args[1024] = "";
+-		size_t size = sizeof(args) - 1;
+-		const char *at = NULL;
+-
+-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+-			for (at = args; (at = strstr(at, RWD_SMALLFMT_KEY)) != NULL;
+-			     at += strlen(RWD_SMALLFMT_KEY)) {
+-				if (at == args || at[-1] == ' ') {
+-					break;
+-				}
+-			}
+-		}
+-		rwd_small_formats = at != NULL && at[strlen(RWD_SMALLFMT_KEY)] == '1';
++		rwd_small_formats = rwd_bootarg_is_1("sweetmetal_smallfmt=");
+ 	}
+ 	return rwd_small_formats;
+ }
+ 
++/* metal 0029: boot-arg sweetmetal_layout=1, read the same way; -1 = not read yet */
++int rwd_texture_layouts = -1;
++
++int
++rwd_texture_layouts_on(void)
++{
++	if (rwd_texture_layouts < 0) {
++		rwd_texture_layouts = rwd_bootarg_is_1("sweetmetal_layout=");
++	}
++	return rwd_texture_layouts;
++}
++
+ unsigned
+ rwd_xr_alias_format(unsigned metal_pixel_format)
+ {
+@@ -709,3 +725,83 @@
+ 	}
+ 	return texture;
+ }
++
++/*
++ * metal 0029: the arithmetic of a texture layout (RedwoodTextureLayout in redwoodmetal.m), here so
++ * that drawable_test can run it on any machine.
++ *
++ * CoreAnimation (CA::Render::new_mtl_texture_layout and its callers, dsc 20H392) treats a layout's
++ * memory as LINEAR rows with the SOURCE's row length and offsets: it copies with
++ * -copyFromLinearBytes:... and then uploads from the same memory with the same row lengths. So the
++ * layout is the identity: a byte goes to the offset it came from, and `size` is an upper bound for
++ * any plausible source pitch -- per mip align(w * bpp, 256) * h, plus 64 KiB, rounded to 16 KiB.
++ */
++int
++rwd_layout_make(struct rwd_layout *layout, unsigned pixel_format, unsigned width, unsigned height,
++		unsigned mips, char *why, size_t why_size)
++{
++	unsigned bytes_per_pixel = 0;
++	uint64_t size = 0;
++
++	if (layout == NULL || width == 0 || height == 0) {
++		rwd_say(why, why_size, "a texture layout of %ux%u (format %u) has nothing to lay out",
++		    width, height, pixel_format);
++		return -1;
++	}
++	if (rwd_format_of_metal(pixel_format, NULL, &bytes_per_pixel, why, why_size) != 0) {
++		return -1;      /* the sentence names the format and why */
++	}
++	if (mips == 0) {
++		mips = 1;
++	}
++	for (unsigned i = 0; i < mips && i < 32; i++) {
++		uint64_t w = width >> i ? width >> i : 1;
++		uint64_t h = height >> i ? height >> i : 1;
++		size += ((w * bytes_per_pixel + 255) & ~(uint64_t)255) * h;
++	}
++	size = (size + 65536 + 16383) & ~(uint64_t)16383;
++	layout->pixel_format = pixel_format;
++	layout->width = width;
++	layout->height = height;
++	layout->mips = mips;
++	layout->bytes_per_pixel = bytes_per_pixel;
++	layout->size = size;
++	return 0;
++}
++
++int
++rwd_layout_copy(const struct rwd_layout *layout, const void *src, uint64_t linear_offset,
++		uint64_t linear_bytes_per_row, void *dst, uint64_t x, uint64_t y, uint64_t width,
++		uint64_t height, char *why, size_t why_size)
++{
++	uint64_t row, start, last, end;
++
++	if (layout == NULL || src == NULL || dst == NULL) {
++		rwd_say(why, why_size, "a layout copy needs a layout, a source and a destination");
++		return -1;
++	}
++	if (width == 0 || height == 0) {
++		return 0;
++	}
++	/* the last row ends furthest; every product and sum checked, nothing written on failure */
++	if (__builtin_mul_overflow(width, (uint64_t)layout->bytes_per_pixel, &row) ||
++	    __builtin_mul_overflow(x, (uint64_t)layout->bytes_per_pixel, &start) ||
++	    __builtin_mul_overflow(y + height - 1, linear_bytes_per_row, &last) ||
++	    y + height - 1 < y ||
++	    __builtin_add_overflow(start, last, &end) ||
++	    __builtin_add_overflow(end, linear_offset, &end) ||
++	    __builtin_add_overflow(end, row, &end) || end > layout->size) {
++		rwd_say(why, why_size, "a copy of %llux%llu at (%llu, %llu), %u bytes a pixel, %llu "
++		    "bytes a row from offset %llu would end past the layout's %llu bytes; nothing "
++		    "copied", (unsigned long long)width, (unsigned long long)height,
++		    (unsigned long long)x, (unsigned long long)y, layout->bytes_per_pixel,
++		    (unsigned long long)linear_bytes_per_row, (unsigned long long)linear_offset,
++		    (unsigned long long)layout->size);
++		return -1;
++	}
++	for (uint64_t i = 0; i < height; i++) {
++		uint64_t at = linear_offset + (y + i) * linear_bytes_per_row + start;
++		memcpy((uint8_t *)dst + at, (const uint8_t *)src + at, (size_t)row);
++	}
++	return 0;
++}
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index e8e0962..126837b 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -2744,6 +2744,76 @@ - (instancetype)initWithDevice:(RedwoodMetalDevice *)device
+ 	});
+ }
+ 
++/*
++ * metal 0029: a texture layout (boot-arg sweetmetal_layout=1; off, -newTextureLayoutWithDescriptor:
++ * answers nil as before). CA::Render::new_mtl_texture_layout is its only sender; with nil CoreAnimation
++ * made 0x0 images (PosterBoard's 0x0 'RGhA' creates, no wallpaper thumbnails, 0197a). CoreAnimation
++ * sends it only -size, -alignment, -initializeTextureMemory:, -copyFromLinearBytes:... and
++ * -finalizeTextureMemory: (dsc 20H392, 0x188358b28..0x188358c18), and reads the memory back as linear
++ * rows with the source's row lengths, so the layout is the identity (rwd_layout_* in
++ * redwooddrawable.m, where drawable_test runs it).
++ */
++@interface RedwoodTextureLayout : NSObject {
++	struct rwd_layout _layout;
++}
++- (instancetype)initWithLayout:(const struct rwd_layout *)layout;
++@end
++
++@implementation RedwoodTextureLayout
++
++- (instancetype)initWithLayout:(const struct rwd_layout *)layout
++{
++	self = [super init];
++	if (self != nil) {
++		_layout = *layout;
++	}
++	return self;
++}
++
++- (NSUInteger)size { return (NSUInteger)_layout.size; }
++- (NSUInteger)alignment { return 16384; }
++
++- (void)initializeTextureMemory:(void *)memory
++{
++	if (memory != NULL) {
++		memset(memory, 0, (size_t)_layout.size);
++	}
++}
++
++- (void)finalizeTextureMemory:(void *)memory
++{
++	(void)memory;
++}
++
++/* the slice (CoreAnimation passes 0) and bytes per image (0) are not used: one 2D image per level */
++- (void)copyFromLinearBytes:(const void *)bytes linearOffset:(NSUInteger)offset
++	  linearBytesPerRow:(NSUInteger)row linearBytesPerImage:(NSUInteger)image
++	    toTextureMemory:(void *)memory textureSlice:(NSUInteger)slice
++	       textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region
++{
++	static int copies, refusals;
++	char why[384] = { 0 };
++
++	(void)image;
++	(void)slice;
++	if (rwd_layout_copy(&_layout, bytes, offset, row, memory, region.origin.x, region.origin.y,
++	    region.size.width, region.size.height, why, sizeof(why)) != 0) {
++		if (__atomic_fetch_add(&refusals, 1, __ATOMIC_RELAXED) == 0) {
++			rw_print("texture layout (format %u, %ux%u): %s\n", _layout.pixel_format,
++				 _layout.width, _layout.height, why);
++		}
++		return;
++	}
++	if (__atomic_fetch_add(&copies, 1, __ATOMIC_RELAXED) < 8) {
++		rw_print("texture layout copy: level %lu, offset %lu, %lu rows of %lu bytes (row length "
++			 "%lu)\n", (unsigned long)level, (unsigned long)offset,
++			 (unsigned long)region.size.height,
++			 (unsigned long)(region.size.width * _layout.bytes_per_pixel), (unsigned long)row);
++	}
++}
++
++@end
++
+ @implementation RedwoodMetalDevice
+ 
+ + (void)load
+@@ -3274,6 +3344,37 @@ - (void)newRenderPipelineStateWithMeshDescriptor:(id)descriptor
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+ 			isHeapOrBufferBacked:(BOOL)backed
+ {
++	if (rwd_texture_layouts_on()) {
++		/* metal 0029: see RedwoodTextureLayout */
++		static int made, refused;
++		struct rwd_layout layout;
++		char why[512] = { 0 };
++		unsigned format = (unsigned)[descriptor pixelFormat];
++
++		RW_ONCE("texture layouts: served (sweetmetal_layout=1); deviceLinearReadOnly"
++			"TextureAlignmentBytes answers %u%s\n",
++			[self respondsToSelector:@selector(deviceLinearReadOnlyTextureAlignmentBytes)] ?
++				((unsigned (*)(id, SEL))objc_msgSend)(self,
++				    @selector(deviceLinearReadOnlyTextureAlignmentBytes)) : 0u,
++			[self respondsToSelector:@selector(deviceLinearReadOnlyTextureAlignmentBytes)] ?
++				"" : " (not answered: missing)");
++		if (descriptor == nil || rwd_layout_make(&layout, format, (unsigned)[descriptor width],
++		    (unsigned)[descriptor height], (unsigned)[descriptor mipmapLevelCount], why,
++		    sizeof(why)) != 0) {
++			if (__atomic_fetch_add(&refused, 1, __ATOMIC_RELAXED) < 8) {
++				rw_print("texture layout refused (format %u%s): %s\n", format,
++					 backed ? ", heap or buffer backed" : "",
++					 descriptor == nil ? "no descriptor" : why);
++			}
++			return nil;
++		}
++		if (__atomic_fetch_add(&made, 1, __ATOMIC_RELAXED) < 8) {
++			rw_print("texture layout: format %u, %ux%u, %u mips, %llu bytes%s\n", format,
++				 layout.width, layout.height, layout.mips,
++				 (unsigned long long)layout.size, backed ? ", heap or buffer backed" : "");
++		}
++		return [[RedwoodTextureLayout alloc] initWithLayout:&layout];
++	}
+ 	(void)descriptor;
+ 	(void)backed;
+ 	RW_ONCE("redwoodmetal: a texture layout was asked for and this driver has none to give; "
+diff --git a/userland/src/drawable_test.c b/userland/src/drawable_test.c
+index e9efbec..f4a0dab 100644
+--- a/userland/src/drawable_test.c
++++ b/userland/src/drawable_test.c
+@@ -239,6 +239,48 @@ refusals(void)
+ 	    "an 'LA08' surface of 640-byte rows fits (64-byte pitch for 2-byte pixels)");
+ 	rwd_small_formats = small_was;
+ 
++	/*
++	 * metal 0029: a 3x2 BGRA texture layout, source rows of 16 bytes from offset 0, copies to
++	 * the same offsets byte for byte, and a region past its size is refused with nothing written.
++	 */
++	struct rwd_layout layout;
++	why[0] = 0;
++	CHECK(rwd_layout_make(&layout, 80, 3, 2, 1, why, sizeof(why)) == 0 &&
++	    layout.bytes_per_pixel == 4 && layout.size == 81920 && layout.size % 16384 == 0,
++	    "a 3x2 BGRA layout is 4 bytes a pixel and 256 x 2 + 64 KiB rounded to 16 KiB (%llu)",
++	    (unsigned long long)layout.size);
++	uint8_t *lsrc = malloc(layout.size), *ldst = malloc(layout.size);
++	CHECK(lsrc != NULL && ldst != NULL, "memory for the layout test");
++	if (lsrc != NULL && ldst != NULL) {
++		for (size_t i = 0; i < layout.size; i++) {
++			lsrc[i] = (uint8_t)(i * 7 + 1);
++		}
++		memset(ldst, 0, layout.size);
++		CHECK(rwd_layout_copy(&layout, lsrc, 0, 16, ldst, 0, 0, 3, 2, why, sizeof(why)) == 0,
++		    "the 3x2 copy is accepted (%s)", why);
++		CHECK(memcmp(ldst, lsrc, 12) == 0 && memcmp(ldst + 16, lsrc + 16, 12) == 0,
++		    "both rows land at the source's own offsets");
++		CHECK(ldst[12] == 0 && ldst[15] == 0 && ldst[28] == 0,
++		    "and the pitch padding is not written");
++		memset(ldst, 0, layout.size);
++		why[0] = 0;
++		CHECK(rwd_layout_copy(&layout, lsrc, layout.size - 8, 16, ldst, 0, 0, 3, 2, why,
++		    sizeof(why)) != 0, "a region ending past the layout's size is refused");
++		int untouched = 1;
++		for (size_t i = 0; i < layout.size; i++) {
++			untouched &= ldst[i] == 0;
++		}
++		CHECK(untouched, "and nothing is written");
++		printf("drawable_test: layout OOB     -> %s\n", why);
++		CHECK(rwd_layout_copy(&layout, lsrc, 0, UINT64_MAX / 2, ldst, 0, 0, 3, 4, why,
++		    sizeof(why)) != 0, "a row length that overflows is refused");
++	}
++	free(lsrc);
++	free(ldst);
++	why[0] = 0;
++	CHECK(rwd_layout_make(&layout, 500, 16, 16, 1, why, sizeof(why)) != 0,
++	    "a two-plane format gets no layout");
++
+ 	struct rwd_surface s = { .surface = 1, .width = 1080, .height = 2400, .rowBytes = 4320,
+ 				 .size = 4320 * 2400, .planes = 1 };
+ 	why[0] = 0;
