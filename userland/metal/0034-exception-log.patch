@@ -1,0 +1,88 @@
+Subject: metal 0034: an uncaught exception's reason in the log under sweetx bit 0x20
+
+AegirPoster aborts after its earth draw fails with only libc++abi's "terminating due to uncaught
+exception of type NSException" in the ring; CoreFoundation's own line goes to os_log and the
+abort's backtrace has lost the thrower (RESEARCH_WALLPAPER A3, CRASH_CENSUS). With the bit, the
+first device of a process Metal is offered to installs an NSUncaughtExceptionHandler that logs,
+once per process, "exc: name: reason" (cut at 160) and the first 8 callStackSymbols (cut at 120),
+then calls the handler that was there before (NSGetUncaughtExceptionHandler). Off: not installed.
+
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -3036,7 +3036,67 @@
+ 		}
+ 	});
+ }
++
++/*
++ * metal 0034 (boot-arg sweetx bit 0x20): an uncaught NSException's name, reason and the top
++ * of its callStackSymbols in this driver's log. AegirPoster aborts with only libc++abi's
++ * "terminating due to uncaught exception of type NSException" in the ring: CoreFoundation's
++ * "*** Terminating app due to uncaught exception" goes to os_log (RESEARCH_WALLPAPER A3,
++ * CRASH_CENSUS). Installed once per process, at the first device of a process Metal is
++ * offered to, only with the bit. The handler found there (NSGetUncaughtExceptionHandler) is
++ * called after the lines, so whatever ran before still runs. Once per process: one line of
++ * name and reason (cut at 160), then the first 8 frames (cut at 120). The frames are the
++ * thrower's, captured at the throw, which the abort's own backtrace has lost.
++ */
++static NSUncaughtExceptionHandler *rw_exc_previous;
++
++static void
++rw_exc_handler(NSException *exception)
++{
++	static int said;
+ 
++	if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) == 0) {
++		@try {
++			NSArray *symbols = [exception callStackSymbols];
++			NSUInteger count = [symbols count];
++			const char *name = [[exception name] UTF8String];
++			const char *reason = [[exception reason] UTF8String];
++
++			rw_print("exc: %.60s: %.160s\n", name != NULL ? name : "(no name)",
++				 reason != NULL ? reason : "(no reason)");
++			for (NSUInteger i = 0; i < count && i < 8; i++) {
++				const char *frame = [[symbols objectAtIndex:i] UTF8String];
++
++				rw_print("exc: %.120s\n", frame != NULL ? frame : "?");
++			}
++		} @catch (id inner) {
++			(void)inner;
++			rw_print("exc: (the exception could not be described)\n");
++		}
++	}
++	if (rw_exc_previous != NULL) {
++		rw_exc_previous(exception);
++	}
++}
++
++static void
++rw_exc_install(void)
++{
++	static dispatch_once_t once;
++
++	if (!(rwd_sweetx() & RWD_SWEETX_EXCLOG)) {
++		return;
++	}
++	dispatch_once(&once, ^{
++		NSUncaughtExceptionHandler *previous = NSGetUncaughtExceptionHandler();
++
++		if (previous != rw_exc_handler) {
++			rw_exc_previous = previous;
++			NSSetUncaughtExceptionHandler(rw_exc_handler);
++		}
++	});
++}
++
+ @implementation RedwoodMetalDevice
+ 
+ + (void)load
+@@ -3056,6 +3116,7 @@
+ 
+ 	ensure_spi([self class]);
+ 	rw_buftex_install([RedwoodMetalDevice class]);   /* 0032: nothing without sweetx 0x08 */
++	rw_exc_install();   /* 0034: nothing without sweetx 0x20 */
+ 
+ 	self = [super init];
+ 	if (self == nil) {

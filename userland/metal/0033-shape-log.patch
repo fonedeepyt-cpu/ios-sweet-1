@@ -1,0 +1,211 @@
+Subject: metal 0033: shape log under sweetx bit 0x10
+
+Diagnostics only (RESEARCH_GLYPHS-2026-12-06): CC glyphs and the battery outline are
+CAShapeLayer content, which reaches Metal as an A8Unorm texture filled with -replaceRegion: or,
+on CA's GPU path renderer, as a memoryless R32Float path-buffer and path_* pipelines. With the
+bit, "shape:" lines say which: textures of format 1 (A8), 10 (R8), 55 (R32Float) or storage
+mode 3 (memoryless), from -newTextureWithDescriptor: and over IOSurfaces (size, mips, usage,
+storage, rows when known, ok/nil); the -setLabel: those formats are given (installed on the
+texture class only with the bit, then the inherited setter runs); every A8 -replaceRegion:
+(region, level, bytesPerRow, how many of its bytes are non-zero, result); and render pipelines
+whose vertex or fragment function name starts _Ialp or path_ (names, ok/nil and the refusal).
+Each site: the first 8, then the 16th, 32nd, ... with the count. Off: not one call changes.
+
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -777,6 +777,142 @@
+ }
+ 
+ /*
++ * metal 0033 (boot-arg sweetx bit 0x10): the shape log, diagnostics only (RESEARCH_GLYPHS
++ * 2026-12-06). CAShapeLayer coverage reaches Metal as an A8Unorm texture filled with
++ * -replaceRegion: (CA::OGL::MetalContext::update_image) or, on the GPU path renderer, as a
++ * memoryless R32Float "path-buffer" attachment and path_* / _Ialp pipelines. This says which
++ * of them a process makes: A8 (1) and R8 (10) textures, R32Float (55) and memoryless
++ * (storage 3) ones, their labels, every A8 -replaceRegion: with whether its bytes are all
++ * zero, and pipelines whose function names start _Ialp or path_. Rate-limited per site
++ * (rw_sweetx_rate). Nothing is changed: the call goes on exactly as without the bit.
++ */
++static BOOL
++rw_shape_on(void)
++{
++	return (rwd_sweetx() & RWD_SWEETX_SHAPELOG) != 0;
++}
++
++static BOOL
++rw_shape_format(unsigned format)
++{
++	return format == 1 || format == 10 || format == 55;
++}
++
++static BOOL
++rw_shape_name(NSString *name)
++{
++	return name != nil && ([name hasPrefix:@"_Ialp"] || [name hasPrefix:@"path_"]);
++}
++
++/* a texture made by -newTextureWithDescriptor: or over an IOSurface (rows 0: none) */
++static void
++rw_shape_texture(const char *how, const struct rwa_texture_shape *shape, unsigned storage,
++		 unsigned long rows, BOOL made)
++{
++	static unsigned long site;
++	unsigned long n;
++
++	if (!rw_shape_on() || !(rw_shape_format(shape->pixel_format) || storage == 3) ||
++	    (n = rw_sweetx_rate(&site)) == 0) {
++		return;
++	}
++	rw_print("shape: #%lu %s fmt %u %ux%u mips %u usage 0x%x stor %u rows %lu -> %s\n", n,
++		 how, shape->pixel_format, shape->width, shape->height, shape->mip_levels,
++		 shape->usage, storage, rows, made ? "ok" : "nil");
++}
++
++/* the label a texture of those formats is given after it was made (installed with the bit) */
++static void (*rw_shape_label_super)(id, SEL, NSString *);
++
++static void
++rw_shape_label(id self, SEL cmd, NSString *label)
++{
++	static unsigned long site;
++	unsigned format = (unsigned)[self pixelFormat];
++	unsigned long n;
++
++	if (rw_shape_format(format) && (n = rw_sweetx_rate(&site)) != 0) {
++		rw_print("shape: #%lu label fmt %u %lux%lu: %.80s\n", n, format,
++			 (unsigned long)[self width], (unsigned long)[self height],
++			 label != nil ? [label UTF8String] : "(nil)");
++	}
++	if (rw_shape_label_super != NULL) {
++		rw_shape_label_super(self, cmd, label);
++	}
++}
++
++static void
++rw_shape_install(Class cls)
++{
++	static dispatch_once_t once;
++
++	if (!rw_shape_on()) {
++		return;
++	}
++	dispatch_once(&once, ^{
++		SEL sel = @selector(setLabel:);
++		Class base = class_getSuperclass(cls);
++
++		if (base == Nil || !class_respondsToSelector(base, sel)) {
++			rw_print("shape: no -setLabel: to follow; labels not logged\n");
++			return;
++		}
++		rw_shape_label_super = (void (*)(id, SEL, NSString *))
++		    class_getMethodImplementation(base, sel);
++		if (!class_addMethod(cls, sel, (IMP)rw_shape_label, "v@:@")) {
++			rw_print("shape: -setLabel: not installed\n");
++		}
++	});
++}
++
++/* an A8 -replaceRegion:, and whether what it writes is all zero */
++static void
++rw_shape_replace(MTLRegion region, NSUInteger level, const void *bytes, NSUInteger stride,
++		 int rc)
++{
++	static unsigned long site;
++	unsigned long n, nonzero = 0, total;
++	NSUInteger w = region.size.width, h = region.size.height;
++	NSUInteger rows = stride != 0 ? stride : w;
++
++	if ((n = rw_sweetx_rate(&site)) == 0) {
++		return;
++	}
++	total = (unsigned long)(w * h);
++	/* only bytes the library has just read itself (rc 0) are read again here */
++	if (rc == 0 && bytes != NULL && rows >= w) {
++		for (NSUInteger y = 0; y < h; y++) {
++			const uint8_t *row = (const uint8_t *)bytes + y * rows;
++
++			for (NSUInteger x = 0; x < w; x++) {
++				nonzero += row[x] != 0;
++			}
++		}
++	}
++	rw_print("shape: #%lu A8 replace %lux%lu at %lu,%lu lvl %lu rows %lu nonzero %lu/%lu "
++		 "rc %d\n", n, (unsigned long)w, (unsigned long)h,
++		 (unsigned long)region.origin.x, (unsigned long)region.origin.y,
++		 (unsigned long)level, (unsigned long)stride, nonzero, total, rc);
++}
++
++/* a render pipeline whose vertex or fragment function name starts _Ialp or path_ */
++static void
++rw_shape_pipeline(NSString *vertex, NSString *fragment, BOOL made, const char *why)
++{
++	static unsigned long site;
++	unsigned long n;
++
++	if (!rw_shape_on() || !(rw_shape_name(vertex) || rw_shape_name(fragment)) ||
++	    (n = rw_sweetx_rate(&site)) == 0) {
++		return;
++	}
++	rw_print("shape: #%lu pipeline %.48s / %.48s -> %s%s%.120s\n", n,
++		 vertex != nil ? [vertex UTF8String] : "-",
++		 fragment != nil ? [fragment UTF8String] : "-", made ? "ok" : "nil",
++		 made ? "" : ": ", made ? "" : why);
++}
++
++/*
+  * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
+  * the call site, which is the difference between this and RW_AGAIN above.
+  *
+@@ -3290,6 +3426,10 @@
+ 	    [fragment_air bytes], [fragment_air length], [[fragment name] UTF8String],
+ 	    &shape, &info, why, sizeof(why));
+ 	rw_lib_unlock();
++	if (rw_shape_on()) {   /* 0033: nothing without sweetx 0x10 */
++		rw_shape_pipeline(vertex != nil ? [vertex name] : nil, [fragment name],
++				  render != NULL, why);
++	}
+ 
+ 	if (render == NULL) {
+ 		/* PRINTED as well as returned, and RW_AGAIN because the same specification
+@@ -3554,6 +3694,10 @@
+ 	struct rwa_texture *texture = mesa.texture_create(_mesa, &lib_shape, why, sizeof(why));
+ 	rw_lib_unlock();
+ 
++	if (rw_shape_on()) {   /* 0033: nothing without sweetx 0x10 */
++		rw_shape_texture("new", &shape, (unsigned)[descriptor storageMode], 0,
++				 texture != NULL);
++	}
+ 	if (texture == NULL) {
+ 		rw_print("%s\n", why);
+ 		return nil;
+@@ -4178,6 +4322,10 @@
+ 	texture = rwd_texture_for_surface(_mesa, s, p, (const struct rwd_texture_shape *)&shape,
+ 					  &took, why, sizeof(why));
+ 	rw_lib_unlock();
++	if (rw_shape_on()) {   /* 0033 */
++		rw_shape_texture("surface", &shape, (unsigned)[d storageMode],
++				 texture != NULL ? took.rowBytes : 0, texture != NULL);
++	}
+ 	if (texture == NULL) {
+ 		RW_AGAIN("no drawable: %s\n", why);
+ 		return nil;
+@@ -4683,6 +4831,8 @@
+ 	 * be a render target at all. */
+ 	const char *names[] = { "MTLTexture", "MTLTextureImplementation" };
+ 
++	rw_shape_install(self);   /* 0033: -setLabel: followed only with sweetx 0x10 */
++
+ 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+ 		Protocol *p = objc_getProtocol(names[i]);
+ 
+@@ -4800,6 +4950,9 @@
+ 	rc = mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
+ 				stride, why, sizeof(why));
+ 	rw_lib_unlock();
++	if (_shape.pixel_format == 1 && rw_shape_on()) {
++		rw_shape_replace(region, level, bytes, stride, rc);   /* 0033 */
++	}
+ 	if (rc != 0) {
+ 		rw_print("writing texels: %s\n", why);
+ 	}

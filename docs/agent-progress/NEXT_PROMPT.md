@@ -1,4 +1,19 @@
-# Next: boot 0198a (already flashed), then ONE batch build from the 2026-12-06 research
+# Next: finish batch 0199 (sweetx), flash, boot — user typed "si, flashea" 2026-12-06 18:4x (re-confirm in a new session)
+
+State 2026-12-06 18:45 (spec `SPEC_BATCH_0199-2026-12-06.md`, one boot-arg `sweetx=0x3f`, drop `sweetoslog=chronod`):
+- metaltest items 26 (A8 unaligned rows), 27 (ASTC void-extent, encoding checked by the lead), 28 (buffer texture)
+  written in `userland/metaltest/metaltest.m`; `bash tools/metal-build.sh test` builds. Uncommitted.
+- xnu 0184 written (`xnu/patches/0184-sweet-fb-late-wait.patch`, SweetFramebuffer.cpp only; check-patch ok; NOT compiled,
+  NOT reviewed; wait runs on the 0145 presenter thread, log `SWEET FTRACE:`). cxnu-b2 has 0182-0184 uncommitted.
+- metal 0031 (sweetx reader + ASTC), 0032 (buffer textures; adds Mesa patch ``), 0033 (shape log),
+  0034 (exception log) written in `userland/metal/`; `metal-build.sh driver` + `ios` build; host drawable_test 45/45.
+  NOT reviewed. The `driver` stage wipes `obj/`: rerun `bash tools/metal-build.sh test` before `payload`.
+- Next session order: review 0184 + 0031-0034 diffs (lead), push for kernel CI, `test` + `payload`, image with
+  `sweetx=0x3f` minus `sweetoslog=chronod`, re-confirm flash, `tools/metal-flash-test.sh b2-0189.raw ...`, user check.
+- 0198a never booted: USB wedged after the 2026-12-05 flash (5 of 5); phone back in fastboot 18:44.
+- If the kernel CI is not ready, a metal-only boot works: kernel 0183 image + `sweetx=0x3c` (kernel ignores it).
+- User 2026-12-06: no more agent armies (usage limits); lead-only, 1-2 cheap spawns max.
+
 
 State 2026-12-06:
 - Phone: `userdata` flashed 2026-12-05 with `b2-0189.raw` + metal 0029 (`sweetmetal_layout=1`) + 0030

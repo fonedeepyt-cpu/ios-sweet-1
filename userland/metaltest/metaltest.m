@@ -1114,6 +1114,192 @@ t25(void)
 }
 
 /*
+ * Helper for 26..28: draw the full-target quad with fs_tex sampling src (nearest) into a fresh
+ * BGRA8 target of w x h, so every target pixel centre lands on one texel centre. px gets BGRA.
+ * Returns R_PASS, or R_FAIL/R_SKIP with the reason set.
+ */
+static int
+sampleInto(id<MTLTexture> src, int w, int h, uint8_t *px)
+{
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> p = makePipe(@"fs_tex", MTLPixelFormatInvalid, NO);
+	if (!p) {
+		return g_pr;
+	}
+	id<MTLTexture> t = newTex(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+		MTLStorageModeShared, NO);
+	id<MTLCommandBuffer> cb = t ? [g_q commandBuffer] : nil;
+	id<MTLRenderCommandEncoder> e = cb ? beginPass(cb, t, MTLClearColorMake(0, 0, 0, 0), nil) : nil;
+	if (!e) {
+		return fail("render target or encoder nil");
+	}
+	[e setRenderPipelineState:p];
+	[e setFragmentTexture:src atIndex:0];
+	if (!draw(e, kQuad, 4, MTLPrimitiveTypeTriangleStrip, NULL, 0.0f)) {
+		return R_FAIL;
+	}
+	[e endEncoding];
+	if (!finish(cb, "sample quad")) {
+		return R_FAIL;
+	}
+	readTex(t, px, w, h);
+	return R_PASS;
+}
+
+/*
+ * 26: 8-bit single-channel textures, 37 x 19, replaceRegion with bytesPerRow 37 (not a multiple
+ * of anything). A8Unorm samples as (0,0,0,v), R8Unorm as (v,0,0,1). Each texel is sampled
+ * 1:1 into a 37x19 target and every pixel compared exactly.
+ */
+static int
+t26(void)
+{
+	enum { TW = 37, TH = 19 };
+	static uint8_t data[TW * TH], px[TW * TH * 4];
+	for (int y = 0; y < TH; y++) {
+		for (int x = 0; x < TW; x++) {
+			data[y * TW + x] = (uint8_t)(x * 7 + y * 13 + 1);
+		}
+	}
+	static const MTLPixelFormat fmts[2] = { MTLPixelFormatA8Unorm, MTLPixelFormatR8Unorm };
+	static const char *names[2] = { "A8", "R8" };
+	for (int f = 0; f < 2; f++) {
+		id<MTLTexture> src = newTex(fmts[f], TW, TH, MTLTextureUsageShaderRead, MTLStorageModeShared, NO);
+		if (!src) {
+			return skip(f ? "R8Unorm texture is nil" : "A8Unorm texture is nil");
+		}
+		[src replaceRegion:MTLRegionMake2D(0, 0, TW, TH) mipmapLevel:0 withBytes:data bytesPerRow:TW];
+		int r = sampleInto(src, TW, TH, px);
+		if (r != R_PASS) {
+			return r;
+		}
+		int bad = 0;
+		for (int y = 0; y < TH; y++) {
+			for (int x = 0; x < TW; x++) {
+				const uint8_t *q = px + ((size_t)y * TW + (size_t)x) * 4;   /* BGRA */
+				uint8_t v = data[y * TW + x];
+				BOOL ok = f == 0 ? (q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == v)
+						 : (q[2] == v && q[1] == 0 && q[0] == 0 && q[3] == 255);
+				if (!ok && bad++ == 0) {
+					fail("%s px(%d,%d) BGRA %u,%u,%u,%u want value %u", names[f], x, y, q[0], q[1], q[2],
+						q[3], v);
+				}
+			}
+		}
+		if (bad) {
+			size_t n = strlen(g_why);
+			snprintf(g_why + n, sizeof(g_why) - n, " (%d of %d wrong)", bad, TW * TH);
+			return R_FAIL;
+		}
+	}
+	note("A8 and R8, %d px each, exact", TW * TH);
+	return R_PASS;
+}
+
+/*
+ * 27: ASTC 4x4 LDR, 8x8 texels = 2x2 blocks, every block a void-extent block with one colour.
+ * Layout from the Khronos Data Format Specification, ASTC chapter, "Void-Extent Blocks" (2D):
+ * bits 0-8 = 111111100, bit 9 = D (0 = LDR), bits 10-11 = 11, bits 12-63 = extent (all ones
+ * = no extent), then R, G, B, A as UNORM16 in bits 64-79, 80-95, 96-111, 112-127.
+ * Low 64 bits = 0xFFFFFFFFFFFFFDFC. Colour R=0xFFFF G=0x8080 B=0 A=0xFFFF = 255,128,0,255.
+ */
+static int
+t27(void)
+{
+	enum { N = 8 };
+	static const uint8_t blk[16] = { 0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+		0xFF, 0xFF, 0x80, 0x80, 0x00, 0x00, 0xFF, 0xFF };
+	uint8_t data[4 * 16];
+	for (int i = 0; i < 4; i++) {
+		memcpy(data + i * 16, blk, 16);
+	}
+	id<MTLTexture> src = newTex(MTLPixelFormatASTC_4x4_LDR, N, N, MTLTextureUsageShaderRead, MTLStorageModeShared, NO);
+	if (!src) {
+		return skip("ASTC_4x4_LDR texture is nil (feature off)");
+	}
+	[src replaceRegion:MTLRegionMake2D(0, 0, N, N) mipmapLevel:0 withBytes:data bytesPerRow:32];
+	static uint8_t px[N * N * 4];
+	int r = sampleInto(src, N, N, px);
+	if (r != R_PASS) {
+		return r;
+	}
+	for (int y = 0; y < N; y++) {
+		for (int x = 0; x < N; x++) {
+			if (!probe(px, N, x, y, 1.0f, 128.0f / 255.0f, 0.0f, 1.0f)) {
+				return R_FAIL;
+			}
+		}
+	}
+	note("%d px = 255,128,0,255 +-1", N * N);
+	return R_PASS;
+}
+
+/*
+ * 28: a texture made over a shared buffer (newTextureWithDescriptor:offset:bytesPerRow:, offset 0,
+ * bytesPerRow rounded up to minimumLinearTextureAlignment) aliases the buffer: pattern B written
+ * into the buffer after the texture exists must be what the shader samples, not pattern A.
+ */
+static int
+t28(void)
+{
+	enum { TW = 16, TH = 16 };
+	NSUInteger al = [g_dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+	if (al == 0) {
+		al = 16;
+	}
+	NSUInteger bpr = ((TW * 4 + al - 1) / al) * al;
+	id<MTLBuffer> buf = [g_dev newBufferWithLength:bpr * TH options:MTLResourceStorageModeShared];
+	if (!buf) {
+		return fail("newBufferWithLength nil");
+	}
+	uint8_t *m = (uint8_t *)[buf contents];
+	memset(m, 0xA5, bpr * TH);
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		width:TW height:TH mipmapped:NO];
+	d.usage = MTLTextureUsageShaderRead;
+	d.storageMode = MTLStorageModeShared;
+	id<MTLTexture> src = [buf newTextureWithDescriptor:d offset:0 bytesPerRow:bpr];
+	if (!src) {
+		return skip("buffer-backed texture is nil (feature off)");
+	}
+	for (int y = 0; y < TH; y++) {
+		for (int x = 0; x < TW; x++) {
+			uint8_t *q = m + (size_t)y * bpr + (size_t)x * 4;   /* BGRA */
+			q[0] = (uint8_t)(x * 15);
+			q[1] = (uint8_t)(y * 15);
+			q[2] = (uint8_t)(0x40 + x + y);
+			q[3] = 255;
+		}
+	}
+	static uint8_t px[TW * TH * 4];
+	int r = sampleInto(src, TW, TH, px);
+	if (r != R_PASS) {
+		return r;
+	}
+	int bad = 0;
+	for (int y = 0; y < TH; y++) {
+		for (int x = 0; x < TW; x++) {
+			const uint8_t *q = px + ((size_t)y * TW + (size_t)x) * 4;
+			if (!(q[0] == (uint8_t)(x * 15) && q[1] == (uint8_t)(y * 15) && q[2] == (uint8_t)(0x40 + x + y) &&
+			      q[3] == 255) && bad++ == 0) {
+				fail("px(%d,%d) BGRA %u,%u,%u,%u want %u,%u,%u,255 (new buffer contents)", x, y, q[0], q[1],
+					q[2], q[3], (unsigned)(uint8_t)(x * 15), (unsigned)(uint8_t)(y * 15),
+					(unsigned)(uint8_t)(0x40 + x + y));
+			}
+		}
+	}
+	if (bad) {
+		size_t n = strlen(g_why);
+		snprintf(g_why + n, sizeof(g_why) - n, " (%d of %d wrong)", bad, TW * TH);
+		return R_FAIL;
+	}
+	note("bpr %lu, %d px show the post-creation write", (unsigned long)bpr, TW * TH);
+	return R_PASS;
+}
+
+/*
  * -setScissorRect: then a full-target quad: inside the rectangle the draw colour, everywhere
  * else the pass's clear colour, every pixel checked. The rectangle is off-centre in both axes
  * so that a y measured from the bottom (rows 48..59 here) or swapped axes cannot pass, and
@@ -1274,6 +1460,8 @@ main(int argc, char **argv)
 		{ "64 draws, one commit", t21, 10 }, { "CA std_vert0_lpf + fs_color", t22, 30 },
 		{ "CA fixed_vert_lph_spc + fs_color", t23, 30 }, { "CA fixed_vert_lpf_spc + fs_color", t24, 30 },
 		{ "fwidth across a triangle edge", t25, 10 },
+		{ "A8/R8 texture, unaligned row", t26, 10 }, { "ASTC 4x4 void-extent", t27, 10 },
+		{ "texture over a buffer sees later write", t28, 10 },
 	};
 	int counts[3];
 	int tmo_in_row;

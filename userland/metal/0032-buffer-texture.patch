@@ -1,0 +1,574 @@
+Subject: metal 0032: a texture over a buffer's own memory under sweetx bit 0x08
+
+chronod renders widgets with RenderBox, which draws each CGImage into an MTLBuffer, lays a
+texture over it with -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] and on reuse
+rewrites the SAME buffer without touching the texture (RB::TextureCache::prepare, dsc 20H392
+0x1e68f8f8c; RESEARCH_WIDGETS-2026-12-06). Our nil dropped every image; a copy would show stale
+ones. With the bit, rwa_texture_from_buffer makes a one-level linear 2D texture whose memory IS
+the buffer's: tools/mesa/freedreno-alias.patch adds fd_resource_alias_buffer, which is
+fd_resource_from_handle with the buffer's own fd_bo in place of a handle (a buffer under 4 MiB
+is a heap sub-allocation, freedreno_device.c:105-117, and fd_bo_handle gives it no GEM handle
+to import). Found with dlsym in libredwoodair's own image, as 0013 finds fd_passlog_read.
+The A618's two numbers come from Mesa: rows a multiple of 1 << max(log2(cpp) + 4, 6) bytes
+(fd_resource_from_handle's pitchalign, freedreno_resource.c:1545-1553, gmem_align_w 16 on A6xx,
+freedreno_devices.py:150; freedreno checks it again), and a start a multiple of 32 (fd6_view.c:248
+writes the address into TEX_CONST_4, whose BASE_LO starts at bit 5, a6xx.xml:6060-6061). A
+texture that would not fit, a shape other than one-level 2D, depth/compressed formats and any
+usage beyond sampling are refused: nil and one rate-limited "buftex:" line. The texture retains
+the buffer and answers -buffer/-bufferOffset/-bufferBytesPerRow. With the bit the device also
+answers -minimumLinearTextureAlignmentForPixelFormat: (added at the first device) with that
+pitch, which RenderBox reads before sizing the buffer; other formats keep _MTLDevice's answer.
+-newLinearTextureWithDescriptor:... forwards here as before, so CA's copy_image_to_texture takes
+the same path (it falls back on nil). Off: nil and the old line; the class is unchanged.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -1924,8 +1924,177 @@
+       .id = surface_id, .offset = offset, .row_bytes = row_bytes };
+ 
+    return texture_of_shape(device, shape, &import, why, why_size);
++}
++
++/*
++ * 0032 (boot-arg sweetx bit 0x08): a texture over a buffer's own memory (air_metal.h).
++ *
++ * The memory is freedreno's: fd_resource_alias_buffer (tools/mesa/freedreno-alias.patch)
++ * makes a linear one-level resource over the buffer's own fd_bo, because a buffer under
++ * 4 MiB is a sub-allocation of the device heap and has no GEM handle to import through
++ * resource_from_handle. Found with dlsym in THIS image, as 0013 finds fd_passlog_read:
++ * libOSMesa in the same process carries its own freedreno.
++ *
++ * The two numbers the A618 needs, both read off Mesa rather than chosen:
++ *   - the pitch, a multiple of 1 << max(log2(bytes per texel) + log2(gmem_align_w), 6)
++ *     (fd_resource_from_handle, freedreno_resource.c:1545-1553; gmem_align_w is 16 on every
++ *     A6xx, freedreno_devices.py:150): 64 bytes for 1-, 2- and 4-byte texels, 128 for 8,
++ *     256 for 16. freedreno checks it again and refuses on its own;
++ *   - the start, a multiple of 32 bytes: TEX_CONST_4 holds the base from bit 5 up
++ *     (registers/adreno/a6xx.xml:6060-6061, BASE_LO low=5 shr=5), so anything finer would
++ *     be dropped silently. Heap sub-allocations are 64-byte aligned (SUBALLOC_ALIGNMENT).
++ */
++#ifdef GALLIUM_FREEDRENO
++typedef struct pipe_resource *(*rwa_alias_fn)(struct pipe_screen *,
++                                              const struct pipe_resource *,
++                                              struct pipe_resource *, unsigned, unsigned);
++
++static rwa_alias_fn
++buffer_alias_hook(void)
++{
++   static int looked;
++   static rwa_alias_fn hook;
++#if defined(RTLD_SELF) || defined(RTLD_DEFAULT)
++   if (!looked) {
++#ifdef RTLD_SELF
++      void *sym = dlsym(RTLD_SELF, "fd_resource_alias_buffer");
++#else
++      void *sym = dlsym(RTLD_DEFAULT, "fd_resource_alias_buffer");
++#endif
++      Dl_info mine, theirs;
++      if (sym != NULL && dladdr((void *)rwa_texture_destroy, &mine) != 0 &&
++          dladdr(sym, &theirs) != 0 && mine.dli_fbase == theirs.dli_fbase)
++         hook = (rwa_alias_fn)sym;
++      looked = 1;
++   }
++#endif
++   return hook;
+ }
++#endif
+ 
++/* bytes the pitch of a texel of `pipe` must be a multiple of (see above), 0 if none */
++static unsigned
++alias_pitch_align(enum pipe_format pipe)
++{
++   unsigned cpp = util_format_get_blocksize(pipe);
++   if (!cpp || (cpp & (cpp - 1)) || util_format_is_compressed(pipe))
++      return 0;
++   return 1u << MAX2(util_logbase2(cpp) + 4 /* log2(gmem_align_w = 16) */, 6);
++}
++
++unsigned
++rwa_linear_alignment(struct rwa_device *device, unsigned mtl_format)
++{
++   if (!device || device->software || !(sweetx_bits() & RWA_SWEETX_BUFTEX))
++      return 0;
++#ifdef GALLIUM_FREEDRENO
++   const struct rwa_pixel_format *fmt = pixel_format(mtl_format);
++   if (!fmt || !buffer_alias_hook() || format_is_depth_stencil(fmt->pipe))
++      return 0;
++   return alias_pitch_align(fmt->pipe);
++#else
++   (void)mtl_format;
++   return 0;
++#endif
++}
++
++struct rwa_texture *
++rwa_texture_from_buffer(struct rwa_device *device, const struct rwa_texture_shape *shape,
++                        struct rwa_buffer *buffer, size_t offset, size_t row_bytes,
++                        char *why, size_t why_size)
++{
++   if (!(sweetx_bits() & RWA_SWEETX_BUFTEX)) {
++      say(why, why_size, "a texture over a buffer: sweetx bit 0x08 is clear");
++      return NULL;
++   }
++   if (!device || !shape || !buffer || buffer->device != device) {
++      say(why, why_size, "a texture over a buffer needs a shape and a buffer of this device");
++      return NULL;
++   }
++   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
++   if (!fmt) {
++      say(why, why_size, "pixel format %u is %s", shape->pixel_format,
++          pixel_format_refusal(shape->pixel_format));
++      return NULL;
++   }
++   unsigned width = shape->width, height = shape->height ? shape->height : 1;
++   if (shape->type != RWA_TYPE_2D || width == 0 || (shape->depth > 1) ||
++       shape->array_length > 1 || shape->mip_levels > 1 || shape->sample_count > 1) {
++      say(why, why_size, "type %u %ux%ux%u, %u slices, %u mips, %u samples over a buffer: "
++                         "only a one-level 2D texture is laid over one", shape->type, width,
++          height, shape->depth, shape->array_length, shape->mip_levels, shape->sample_count);
++      return NULL;
++   }
++   if (shape->usage & ~(unsigned)(RWA_USAGE_SHADER_READ | RWA_USAGE_PIXEL_FORMAT_VIEW)) {
++      say(why, why_size, "usage 0x%x over a buffer: served for sampling only", shape->usage);
++      return NULL;
++   }
++   unsigned align = alias_pitch_align(fmt->pipe);
++   if (!align || format_is_depth_stencil(fmt->pipe)) {
++      say(why, why_size, "%s over a buffer: not a colour format with whole texels",
++          fmt->name);
++      return NULL;
++   }
++   uint64_t texel_row = (uint64_t)width * util_format_get_blocksize(fmt->pipe);
++   if (row_bytes < texel_row || row_bytes % align || offset % 32 ||
++       row_bytes > UINT32_MAX || offset > UINT32_MAX) {
++      say(why, why_size, "%s %ux%u at offset %zu, %zu bytes a row: the A618 needs rows of "
++                         "at least %llu bytes in multiples of %u and a start in multiples "
++                         "of 32", fmt->name, width, height, offset, row_bytes,
++          (unsigned long long)texel_row, align);
++      return NULL;
++   }
++   uint64_t end = (uint64_t)offset + (uint64_t)row_bytes * (height - 1) + texel_row;
++   if (end > buffer->size) {
++      say(why, why_size, "%s %ux%u at offset %zu, %zu bytes a row ends at byte %llu of a "
++                         "%zu-byte buffer", fmt->name, width, height, offset, row_bytes,
++          (unsigned long long)end, buffer->size);
++      return NULL;
++   }
++#ifdef GALLIUM_FREEDRENO
++   rwa_alias_fn hook = device->software ? NULL : buffer_alias_hook();
++   if (!hook) {
++      say(why, why_size, "%s has no texture over a buffer's memory (%s)",
++          rwa_device_name(device),
++          device->software ? "a software screen" : "no fd_resource_alias_buffer in this image");
++      return NULL;
++   }
++   if (!device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D, 0,
++                                            0, PIPE_BIND_SAMPLER_VIEW)) {
++      say(why, why_size, "%s cannot sample %s", rwa_device_name(device), fmt->name);
++      return NULL;
++   }
++   struct rwa_texture *texture = calloc(1, sizeof(*texture));
++   if (!texture) {
++      say(why, why_size, "out of memory making a texture");
++      return NULL;
++   }
++   struct pipe_resource templ = {
++      .target = PIPE_TEXTURE_2D, .format = fmt->pipe, .width0 = width, .height0 = height,
++      .depth0 = 1, .array_size = 1, .last_level = 0, .nr_samples = 0,
++      .bind = PIPE_BIND_SAMPLER_VIEW, .usage = PIPE_USAGE_DEFAULT };
++   texture->res = hook(device->screen, &templ, buffer->res, (unsigned)offset,
++                       (unsigned)row_bytes);
++   if (!texture->res) {
++      free(texture);
++      say(why, why_size, "freedreno would not lay %s %ux%u over the buffer at offset %zu "
++                         "with %zu bytes a row", fmt->name, width, height, offset, row_bytes);
++      return NULL;
++   }
++   texture->device = device;
++   texture->shape = *shape;
++   texture->format_name = fmt->name;
++   texture->layers = 1;
++   texture->shader_read = true;
++   texture->shader_write = false;
++   return texture;
++#else
++   say(why, why_size, "%s has no texture over a buffer's memory (no freedreno in this "
++                      "build)", rwa_device_name(device));
++   return NULL;
++#endif
++}
++
+ void
+ rwa_texture_destroy(struct rwa_texture *texture)
+ {
+diff --git a/tools/mesa/air/air_metal.h b/tools/mesa/air/air_metal.h
+--- a/tools/mesa/air/air_metal.h
++++ b/tools/mesa/air/air_metal.h
+@@ -178,6 +178,27 @@
+ 					     unsigned row_bytes, char *why, size_t why_size);
+ 
+ /*
++ * 0032 (boot-arg sweetx bit 0x08, default off): -[MTLBuffer newTextureWithDescriptor:offset:
++ * bytesPerRow:]. A one-level 2D colour texture, sampled only, laid over `buffer`'s OWN memory
++ * from `offset` with `row_bytes` a row: what the processor writes into the buffer afterwards
++ * is what the GPU samples (RenderBox rewrites the buffer and never the texture). Not a copy.
++ * Refused, NULL and a sentence, when the bit is clear, on a software screen, in an image
++ * whose freedreno lacks fd_resource_alias_buffer, or when the A618 cannot take the offset
++ * (a multiple of 32) or the rows (rwa_linear_alignment's multiple), or the image does not
++ * fit in the buffer. rwa_texture_destroy gives it back; the buffer's memory stays alive
++ * while the texture does.
++ *
++ * rwa_linear_alignment: the bytes an offset and a row of `pixel_format` must be a multiple of
++ * for that call (-minimumLinearTextureAlignmentForPixelFormat:), 0 when it would refuse the
++ * format or the bit is clear.
++ */
++struct rwa_texture *rwa_texture_from_buffer(struct rwa_device *device,
++					    const struct rwa_texture_shape *shape,
++					    struct rwa_buffer *buffer, size_t offset,
++					    size_t row_bytes, char *why, size_t why_size);
++unsigned rwa_linear_alignment(struct rwa_device *device, unsigned pixel_format);
++
++/*
+  * Pixels in and out, which is -replaceRegion:... and -getBytes:... on the Metal side. The
+  * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
+  * of 0 means tightly packed. 0, or -1 and a sentence.
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -597,6 +597,12 @@
+ 	int (*texture_gen_mipmap)(struct rwa_device *, struct rwa_texture *, char *, size_t);
+ 	int (*buffer_fill)(struct rwa_device *, struct rwa_buffer *, size_t, size_t, unsigned char,
+ 			   char *, size_t);
++	/* 0032 (sweetx bit 0x08): a texture over a buffer's own memory; absent in older ones,
++	 * and then the buffer's -newTextureWithDescriptor:offset:bytesPerRow: answers nil */
++	struct rwa_texture *(*texture_from_buffer)(struct rwa_device *,
++						   const struct rwa_texture_shape *,
++						   struct rwa_buffer *, size_t, size_t, char *, size_t);
++	unsigned (*linear_alignment)(struct rwa_device *, unsigned);
+ } mesa;
+ 
+ /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
+@@ -681,6 +687,9 @@
+ 	*(void **)&mesa.buffer_copy = dlsym(mesa.handle, "rwa_buffer_copy");
+ 	*(void **)&mesa.texture_gen_mipmap = dlsym(mesa.handle, "rwa_texture_gen_mipmap");
+ 	*(void **)&mesa.buffer_fill = dlsym(mesa.handle, "rwa_buffer_fill");
++	/* 0032: looked up, not required */
++	*(void **)&mesa.texture_from_buffer = dlsym(mesa.handle, "rwa_texture_from_buffer");
++	*(void **)&mesa.linear_alignment = dlsym(mesa.handle, "rwa_linear_alignment");
+ 	if (mesa.texture_copy == NULL || mesa.buffer_copy == NULL ||
+ 	    mesa.texture_gen_mipmap == NULL || mesa.buffer_fill == NULL) {
+ 		mesa.texture_copy = NULL;
+@@ -753,7 +762,20 @@
+ 			}						\
+ 		}							\
+ 	} while (0)
++
++/*
++ * metal 0032-0034: the rate limit of the sweetx logs (the kernel ring is shared; the 0197a
++ * viewport line printed 911 times). The first 8 calls of a site, then the 16th, 32nd, 64th
++ * and so on; the answer is the count to print, 0 to say nothing.
++ */
++static unsigned long
++rw_sweetx_rate(unsigned long *site)
++{
++	unsigned long n = __atomic_add_fetch(site, 1, __ATOMIC_RELAXED);
+ 
++	return (n <= 8 || (n & (n - 1)) == 0) ? n : 0;
++}
++
+ /*
+  * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
+  * the call site, which is the difference between this and RW_AGAIN above.
+@@ -1222,8 +1244,16 @@
+ 	struct rwa_texture *_texture;
+ 	struct rwa_texture_shape _shape;
+ 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
++	/* 0032: the buffer whose memory this texture is (retained), nil for every other texture */
++	id _buffer;
++	NSUInteger _bufferOffset, _bufferRows;
+ }
+ @property (readonly) struct rwa_texture *mesaTexture;
++- (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device
++			      texture:(struct rwa_texture *)texture
++				shape:(const struct rwa_texture_shape *)shape;
++/* 0032: set once, right after init, on a texture made over a buffer's memory */
++- (void)redwoodSetBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)rows;
+ /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
+  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
+  * refuses a depth texture through it by name, so a caller that wants to know what a depth
+@@ -2818,6 +2848,58 @@
+ }
+ 
+ @end
++
++/*
++ * metal 0032 (boot-arg sweetx bit 0x08): -minimumLinearTextureAlignmentForPixelFormat:, added
++ * to the device class at the first device, and only with the bit (without it the class is what
++ * it was). RenderBox asks it (dsc 20H392 0x1e68f9244) before it sizes the buffer it lays a
++ * texture over, so the answer must be what rwa_texture_from_buffer takes: the library's
++ * rwa_linear_alignment, read off freedreno's import rule. A format the library would not lay
++ * over a buffer keeps _MTLDevice's own answer.
++ */
++static NSUInteger (*rw_min_linear_super)(id, SEL, NSUInteger);
++
++static NSUInteger
++rw_min_linear_alignment(id self, SEL cmd, NSUInteger format)
++{
++	struct rwa_device *device = [self mesaDevice];
++	unsigned bytes = 0;
++
++	if (device != NULL && mesa.linear_alignment != NULL) {
++		rw_lib_lock();
++		bytes = mesa.linear_alignment(device, (unsigned)format);
++		rw_lib_unlock();
++	}
++	if (bytes != 0) {
++		return bytes;
++	}
++	if (rw_min_linear_super != NULL) {
++		return rw_min_linear_super(self, cmd, format);
++	}
++	return 256;   /* the largest pitch rwa_linear_alignment answers (16-byte texels) */
++}
++
++static void
++rw_buftex_install(Class cls)
++{
++	static dispatch_once_t once;
++
++	if (!(rwd_sweetx() & RWD_SWEETX_BUFTEX)) {
++		return;
++	}
++	dispatch_once(&once, ^{
++		SEL sel = @selector(minimumLinearTextureAlignmentForPixelFormat:);
++		Class base = class_getSuperclass(cls);
++
++		if (base != Nil && class_respondsToSelector(base, sel)) {
++			rw_min_linear_super = (NSUInteger (*)(id, SEL, NSUInteger))
++			    class_getMethodImplementation(base, sel);
++		}
++		if (!class_addMethod(cls, sel, (IMP)rw_min_linear_alignment, "Q@:Q")) {
++			rw_print("buftex: minimumLinearTextureAlignment not installed\n");
++		}
++	});
++}
+ 
+ @implementation RedwoodMetalDevice
+ 
+@@ -2837,6 +2919,7 @@
+ 	}
+ 
+ 	ensure_spi([self class]);
++	rw_buftex_install([RedwoodMetalDevice class]);   /* 0032: nothing without sweetx 0x08 */
+ 
+ 	self = [super init];
+ 	if (self == nil) {
+@@ -4489,6 +4572,76 @@
+ }
+ - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+ /*
++ * metal 0032 (boot-arg sweetx bit 0x08): a texture over this buffer's OWN memory, through
++ * rwa_texture_from_buffer (air_metal.h). RenderBox (RB::TextureCache::prepare, dsc 20H392
++ * 0x1e68f8f8c) draws a CGImage into a buffer, lays a texture over it and on reuse rewrites the
++ * SAME buffer without touching the texture, so a copy would show stale images: the texture is
++ * the buffer's memory or nothing. nil and one line (rate-limited) when the library refuses
++ * the offset, the rows or the shape. The texture retains the buffer, as Metal's does, and
++ * answers -buffer, -bufferOffset and -bufferBytesPerRow.
++ */
++- (id)redwoodAliasTexture:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
++	      bytesPerRow:(NSUInteger)bytesPerRow
++{
++	static unsigned long made, refused;
++	char why[320] = { 0 };
++	struct rwa_texture *texture = NULL;
++	struct rwa_texture_shape shape = { 0 };
++	unsigned long n;
++
++	if (descriptor != nil) {
++		shape = (struct rwa_texture_shape){
++			.pixel_format = (unsigned)[descriptor pixelFormat],
++			.type = (unsigned)[descriptor textureType],
++			.width = (unsigned)[descriptor width],
++			.height = (unsigned)[descriptor height],
++			.depth = (unsigned)[descriptor depth],
++			.array_length = (unsigned)[descriptor arrayLength],
++			.mip_levels = (unsigned)[descriptor mipmapLevelCount],
++			.sample_count = (unsigned)[descriptor sampleCount],
++			.usage = (unsigned)[descriptor usage],
++		};
++	}
++	if (descriptor == nil) {
++		snprintf(why, sizeof(why), "no descriptor");
++	} else if (_mesa == NULL || [_owner mesaDevice] == NULL) {
++		snprintf(why, sizeof(why), "not a buffer of the compiler library");
++	} else if (mesa.texture_from_buffer == NULL) {
++		snprintf(why, sizeof(why), "the compiler library has no rwa_texture_from_buffer");
++	} else {
++		struct rwa_texture_shape lib_shape = shape;
++
++		if (rw_xr_alias()) {
++			lib_shape.pixel_format = rwd_xr_alias_format(shape.pixel_format);
++		}
++		rw_lib_lock();
++		texture = mesa.texture_from_buffer([_owner mesaDevice], &lib_shape, _mesa,
++						   (size_t)offset, (size_t)bytesPerRow, why,
++						   sizeof(why));
++		rw_lib_unlock();
++	}
++	if (texture == NULL) {
++		if ((n = rw_sweetx_rate(&refused)) != 0) {
++			rw_print("buftex: nil #%lu fmt %u %ux%u off %lu rows %lu: %s\n", n,
++				 shape.pixel_format, shape.width, shape.height, (unsigned long)offset,
++				 (unsigned long)bytesPerRow, why);
++		}
++		return nil;
++	}
++
++	RedwoodMetalTexture *made_texture =
++	    [[RedwoodMetalTexture alloc] initWithRedwoodDevice:_owner texture:texture shape:&shape];
++
++	[made_texture redwoodSetBuffer:self offset:offset bytesPerRow:bytesPerRow];
++	if ((n = rw_sweetx_rate(&made)) != 0) {
++		rw_print("buftex: #%lu fmt %u %ux%u off %lu rows %lu of %lu, aliased\n", n,
++			 shape.pixel_format, shape.width, shape.height, (unsigned long)offset,
++			 (unsigned long)bytesPerRow, (unsigned long)_length);
++	}
++	return made_texture;
++}
++
++/*
+  * A texture laid over this buffer's memory. Textures exist now -- the comment here used to say
+  * they did not -- but the contract still has no call that lays one over a buffer we already own,
+  * so this is nil with a reason rather than nil with a stale excuse.
+@@ -4496,6 +4649,9 @@
+ - (id)newTextureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
+ 		   bytesPerRow:(NSUInteger)bytesPerRow
+ {
++	if (rwd_sweetx() & RWD_SWEETX_BUFTEX) {
++		return [self redwoodAliasTexture:descriptor offset:offset bytesPerRow:bytesPerRow];
++	}
+ 	(void)descriptor; (void)offset; (void)bytesPerRow;
+ 	RW_ONCE("redwoodmetal: a texture over a buffer was asked for; the contract lays a texture "
+ 		"over an IOSurface and over memory of its own, but not over a buffer this driver "
+@@ -4563,10 +4719,20 @@
+ 		mesa.texture_destroy(_texture);
+ 		rw_lib_unlock();
+ 	}
++	[_buffer release];   /* 0032: nil but for a texture over a buffer */
+ 	[super dealloc];
+ }
+ 
+ - (struct rwa_texture *)mesaTexture { return _texture; }
++
++- (void)redwoodSetBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)rows
++{
++	[buffer retain];
++	[_buffer release];
++	_buffer = buffer;
++	_bufferOffset = offset;
++	_bufferRows = rows;
++}
+ 
+ - (id)device                       { return _owner; }
+ - (NSUInteger)width                { return _shape.width; }
+@@ -4583,9 +4749,10 @@
+ - (id)parentTexture                { return nil; }
+ - (NSUInteger)parentRelativeLevel  { return 0; }
+ - (NSUInteger)parentRelativeSlice  { return 0; }
+-- (id)buffer                       { return nil; }
+-- (NSUInteger)bufferOffset         { return 0; }
+-- (NSUInteger)bufferBytesPerRow    { return 0; }
++/* 0032: the buffer under a texture made over one; nil and 0 for every other texture */
++- (id)buffer                       { return _buffer; }
++- (NSUInteger)bufferOffset         { return _bufferOffset; }
++- (NSUInteger)bufferBytesPerRow    { return _bufferRows; }
+ - (id)iosurface                    { return nil; }
+ - (NSUInteger)iosurfacePlane       { return 0; }
+ /* MTLStorageModeShared, except for a multisample texture, which Metal does not allow to be
+diff --git a/tools/mesa/freedreno-alias.patch b/tools/mesa/freedreno-alias.patch
+new file mode 100644
+--- /dev/null
++++ b/tools/mesa/freedreno-alias.patch
+@@ -0,0 +1,81 @@
++--- a/src/gallium/drivers/freedreno/freedreno_resource.c
+++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
++@@ -1817,3 +1817,78 @@
++    pctx->invalidate_resource = fd_invalidate_resource;
++    pctx->get_sample_position = u_default_get_sample_position;
++ }
+++
+++/*
+++ * Darwin on redwood (metal 0032, boot-arg sweetx bit 0x08): a one-level linear 2D texture
+++ * over the memory of an existing buffer resource, for -[MTLBuffer newTextureWithDescriptor:
+++ * offset:bytesPerRow:]. RenderBox writes the buffer again after it made the texture, so
+++ * the texture must BE that memory. This is fd_resource_from_handle with the buffer's own
+++ * fd_bo in place of a handle: a buffer under FD_BO_HEAP_BLOCK_SIZE is a sub-allocation of
+++ * the device heap (freedreno_device.c: heaps on a6xx+, bo_new) and fd_bo_handle() gives
+++ * such a bo no GEM handle to export. The layout, its pitch rule and its checks are
+++ * fd_resource_from_handle's, unchanged; the texture holds its own reference on the bo.
+++ * The caller checks offset and pitch against the buffer's size. Exported so libredwoodair
+++ * can find it with dlsym and still load against a freedreno built without this patch.
+++ */
+++PUBLIC struct pipe_resource *
+++fd_resource_alias_buffer(struct pipe_screen *pscreen,
+++                         const struct pipe_resource *tmpl,
+++                         struct pipe_resource *buffer, unsigned offset,
+++                         unsigned stride);
+++
+++PUBLIC struct pipe_resource *
+++fd_resource_alias_buffer(struct pipe_screen *pscreen,
+++                         const struct pipe_resource *tmpl,
+++                         struct pipe_resource *buffer, unsigned offset,
+++                         unsigned stride)
+++{
+++   struct fd_screen *screen = fd_screen(pscreen);
+++
+++   if (!buffer || buffer->screen != pscreen || buffer->target != PIPE_BUFFER ||
+++       !fd_resource(buffer)->bo || tmpl->target != PIPE_TEXTURE_2D ||
+++       tmpl->last_level != 0 || tmpl->array_size > 1 || tmpl->depth0 > 1 ||
+++       tmpl->nr_samples > 1 || util_format_is_compressed(tmpl->format) ||
+++       util_format_is_depth_or_stencil(tmpl->format))
+++      return NULL;
+++
+++   struct fd_resource *rsc = alloc_resource_struct(pscreen, tmpl);
+++   if (!rsc)
+++      return NULL;
+++
+++   struct fdl_slice *slice = fd_resource_slice(rsc, 0);
+++   struct pipe_resource *prsc = &rsc->b.b;
+++
+++   /* never reallocated or shadowed: the memory is the buffer's */
+++   rsc->b.is_shared = true;
+++
+++   fd_resource_layout_init(prsc);
+++   fd_resource_set_bo(rsc, fd_bo_ref(fd_resource(buffer)->bo));
+++
+++   rsc->internal_format = tmpl->format;
+++   rsc->layout.layer_first = true;
+++   rsc->layout.pitch0 = stride;
+++   slice->offset = offset;
+++   slice->size0 = stride * prsc->height0;
+++
+++   /* fd_resource_from_handle's pitch alignment, word for word */
+++   rsc->layout.pitchalign =
+++      fdl_cpp_shift(&rsc->layout) + util_logbase2(screen->info->gmem_align_w);
+++   if (is_a6xx(screen) || is_a5xx(screen))
+++      rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 6);
+++   else
+++      rsc->layout.pitchalign = MAX2(rsc->layout.pitchalign, 5);
+++
+++   if (rsc->layout.pitch0 < (prsc->width0 * rsc->layout.cpp) ||
+++       fd_resource_pitch(rsc, 0) != rsc->layout.pitch0)
+++      goto fail;
+++
+++   if (screen->layout_resource_for_modifier(rsc, DRM_FORMAT_MOD_LINEAR) < 0)
+++      goto fail;
+++
+++   rsc->valid = true;
+++   return prsc;
+++
+++fail:
+++   fd_resource_destroy(pscreen, prsc);
+++   return NULL;
+++}

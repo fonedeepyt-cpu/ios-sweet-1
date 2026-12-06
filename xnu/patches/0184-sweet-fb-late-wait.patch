@@ -1,0 +1,289 @@
+From: HakiOS
+Subject: [PATCH 0184] xnu 0184: sweetx bit 0x01: a frame not drawn at the vsync tick waits up to L ms on the presenter thread; bit 0x02: SWEET FTRACE once a second
+
+What (boot-arg sweetx, batch 0199; absent or 0 = the code path of 0183, no new thread, no new line):
+- bit 0x01, late wait (RESEARCH_STUTTERS fix A): a tick whose newest swap is not drawn hands it to the 0145
+  presenter thread (started for it when sweetfb_presenter did not start it) instead of putting it back. The
+  presenter waits for its fences up to L ms (L = bits 8-11, 0 = 6; drawnBy: topaz_surface_drawn(s, ms left),
+  which lets go of gGPULock between its 200 us looks) and presents it; not done by then, it does what the
+  tick did: back to fPending unless a newer swap came, counted as "waited for the GPU". The tick never waits;
+  frames drawn at the tick are still presented by the tick (by the presenter with sweetfb_presenter). The two
+  never present at once: no hand-over and no tick present while fPresentBusy, which the presenter clears last.
+- bit 0x02, frame trace (counts only, no behaviour change), one line a second while frames come:
+  "SWEET FTRACE: ticks=N presents=N late=N caught=N waits=N wait_avg_us=N wait_max_us=N replaced=N late_ms=N"
+  late = ticks whose frame was not drawn; caught = of those, drawn within the wait; replaced = frames dropped
+  unshown (a swap over a pending frame, or a newer swap when a late one is given up); late_ms = 0 without bit 1.
+- start, when bit 1 or 2 is set: "SWEET FB: sweetx 0x3: late wait 6 ms, frame trace on" ("off" without bit 2;
+  "late wait 0 ms (no presenter thread: off)" if bit 1 is set and the thread could not start).
+
+Why (RESEARCH_STUTTERS-2026-12-06 row 1): the tick shows a swap only if its GPU work is done at that instant
+(drawn() looks once); 0197a seconds with 60 swaps, 0 presents, "60 waited for the GPU", fence <= 5 ms from done.
+
+Test: sweetx=0x3 (L 6), then 0x103 / 0xa03; SWEET FTRACE caught ~ late in starved seconds; SWEET FPS presents
+near swaps there; no SWEET FREEZE, no vsync timer gap above 17 ms beyond today's. Bisect: sweetx=0x2 (trace only).
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8f80557..56b9d7a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -265,6 +265,7 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	static void presenterMain(void *self, wait_result_t result);
+ 	void presenter(void);
+ 	void notePresent(bool drawn, bool copied, uint64_t began);
++	void ftraceNote(uint32_t late, uint32_t caught, uint32_t replaced, bool waited, uint64_t waitNs);   /* 0184 */
+ 	static void beamProbeMain(void *self, wait_result_t result);
+ 	void beamProbe(void);
+ 	bool beamMeasure(vm_offset_t intf);
+@@ -322,6 +323,17 @@ public:
+ 	uint32_t      fPresentGeneration;     /* one more for each frame handed over (fLock) */
+ 	uint8_t       fPresentRec[SWEET_FB_SWAP_REC_SIZE];
+ 	SweetSurface *fPresentRef[SWEET_FB_LAYERS];   /* 0128: kept until the presenter copied them */
++	/*
++	 * 0184: boot-arg sweetx bit 0x01 (late wait) and bit 0x02 (SWEET FTRACE); all 0 without them.
++	 * With bit 0x01 the tick presents drawn frames and the presenter late ones: one at a time
++	 * (no hand-over while fPresentBusy, no tick present while the presenter has a frame).
++	 */
++	uint32_t      fLateMs;                /* bit 0x01: how long the presenter waits for a late frame; 0 off */
++	uint32_t      fPresentWaitMs;         /* the frame handed over was not drawn at the tick (fLock) */
++	bool          fFtrace;                /* bit 0x02 */
++	uint32_t      fFtLate, fFtCaught, fFtReplaced, fFtWaits;  /* this window (fStatLock) */
++	uint64_t      fFtWaitSum, fFtWaitMax; /* ns (fStatLock) */
++	uint64_t      fFtTicks;               /* fVsyncCount at the last SWEET FTRACE (stats thread) */
+ 	/* 0144: the panel's scan, from the display interface's counters (boot-arg sweetfb_beam) */
+ 	uint32_t      fBeamMode;              /* 0 off, 1 measure and log only, 2 also write behind the scan (0146) */
+ 	vm_offset_t   fBeamIntf;              /* the interface's registers, once they were seen to count; else 0 */
+@@ -376,6 +388,7 @@ public:
+ 	bool shownAgain(const uint8_t *rec);
+ 	void copy(SweetCopyJob *job);
+ 	bool drawn(const uint8_t *rec);
++	bool drawnBy(const uint8_t *rec, uint64_t deadline);    /* 0184 */
+ };
+ 
+ /*
+@@ -871,6 +884,35 @@ AppleCLCD::start(IOService *provider)
+ 			IOLog("SWEET FB: frames put on the panel by a presenter thread\n");
+ 		}
+ 	}
++	/*
++	 * 0184: boot-arg sweetx=N (batch 0199; absent or 0: nothing below runs). Bit 0x01, late wait: a
++	 * tick that finds its frame not drawn hands it to the presenter thread (0145's, started here if
++	 * sweetfb_presenter did not), which waits for its fences up to L ms (L = bits 8-11, 0 = 6) and
++	 * puts it on the panel, or gives up for this tick as the tick does. The tick never waits; frames
++	 * drawn at the tick stay the tick's (unless sweetfb_presenter). Bit 0x02: SWEET FTRACE, a line a
++	 * second while frames come (counts only).
++	 */
++	uint32_t sweetx = 0;
++	PE_parse_boot_argn("sweetx", &sweetx, sizeof(sweetx));
++	fFtrace = (sweetx & 0x02) != 0;
++	if (sweetx & 0x01) {
++		uint32_t late = (sweetx >> 8) & 0xf;
++		bool haveThread = fPresenter;
++		if (!haveThread) {
++			thread_t thread;
++			if (kernel_thread_start(&AppleCLCD::presenterMain, this, &thread) == KERN_SUCCESS) {
++				thread_deallocate(thread);
++				haveThread = true;
++			}
++		}
++		if (haveThread) {
++			fLateMs = late != 0 ? late : 6;
++		}
++	}
++	if (sweetx & 0x03) {
++		IOLog("SWEET FB: sweetx %#x: late wait %u ms%s, frame trace %s\n", sweetx, fLateMs,
++		    (sweetx & 0x01) && fLateMs == 0 ? " (no presenter thread: off)" : "", fFtrace ? "on" : "off");
++	}
+ 	/*
+ 	 * 0143: boot-arg sweetfb_skip=0 copies every swap; by default a swap of exactly the frame the
+ 	 * panel shows already (same GPU-drawn surfaces, fences, unlock seeds and rectangles) is not.
+@@ -1381,14 +1423,34 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		} else if (drawn) {
+ 			bool copied = fb->present(rec);
+ 			fb->notePresent(true, copied, began);
++		} else if (fb->fLateMs != 0) {
++			/*
++			 * 0184 (sweetx bit 0x01): not drawn yet. The presenter waits for it up to fLateMs and
++			 * puts it on the panel or gives up for this tick (counted there); the tick does not wait.
++			 */
++			IOLockLock(fb->fLock);
++			memcpy(fb->fPresentRec, rec, SWEET_FB_SWAP_REC_SIZE);
++			for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++				uint32_t id = get32(rec, 0x54 + 4 * i);
++				fb->fPresentRef[i] = (id != 0 && (get32(rec, 0x104) & (1u << i))) ? sweet_surface_copy(id) : NULL;
++			}
++			fb->fPresentWaitMs = fb->fLateMs;
++			fb->fPresentBusy = true;
++			fb->fPresentGeneration++;
++			IOLockWakeup(fb->fLock, &fb->fPresentGeneration, true);
++			IOLockUnlock(fb->fLock);
++			fb->ftraceNote(1, 0, 0, false, 0);
+ 		} else {
++			bool replaced;
+ 			IOLockLock(fb->fLock);
++			replaced = fb->fDirty;          /* 0184: a newer swap came meanwhile, this one is dropped */
+ 			if (!fb->fDirty) {              /* (no newer frame meanwhile: this one again next tick) */
+ 				memcpy(fb->fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 				fb->fDirty = true;
+ 			}
+ 			IOLockUnlock(fb->fLock);
+ 			fb->notePresent(false, false, began);
++			fb->ftraceNote(1, 0, replaced ? 1 : 0, false, 0);
+ 		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+@@ -1418,6 +1480,31 @@ AppleCLCD::notePresent(bool drawn, bool copied, uint64_t began)
+ 	}
+ }
+ 
++/*
++ * 0184 (sweetx bit 0x02): SWEET FTRACE counts; nothing without the bit. Never called with fLock
++ * held: ticks that found the frame not drawn, late frames drawn within the presenter's wait,
++ * frames dropped before they were shown, and the waits (ns).
++ */
++void
++AppleCLCD::ftraceNote(uint32_t late, uint32_t caught, uint32_t replaced, bool waited, uint64_t waitNs)
++{
++	if (!fFtrace || fStatLock == NULL) {
++		return;
++	}
++	IOLockLock(fStatLock);
++	fFtLate += late;
++	fFtCaught += caught;
++	fFtReplaced += replaced;
++	if (waited) {
++		fFtWaits++;
++		fFtWaitSum += waitNs;
++		if (waitNs > fFtWaitMax) {
++			fFtWaitMax = waitNs;
++		}
++	}
++	IOLockUnlock(fStatLock);
++}
++
+ void
+ AppleCLCD::presenterMain(void *self, wait_result_t result __unused)
+ {
+@@ -1438,8 +1525,39 @@ AppleCLCD::presenter(void)
+ 		}
+ 		seen = fPresentGeneration;
+ 		memcpy(rec, fPresentRec, sizeof(rec));
++		uint32_t waitMs = fPresentWaitMs;       /* 0184: 0 = drawn at the tick (0145) */
++		fPresentWaitMs = 0;
+ 		IOLockUnlock(fLock);
+ 		uint64_t began = mach_absolute_time();
++		if (waitMs != 0) {
++			/*
++			 * 0184 (sweetx bit 0x01): the tick found it not drawn. Wait for its fences up to waitMs
++			 * (drawnBy; nothing of ours held, gGPULock let go of between looks). Not done by then:
++			 * as the tick, back to fPending unless a newer swap came, and tried again next tick.
++			 */
++			uint64_t patience = 0, waitNs = 0;
++			nanoseconds_to_absolutetime((uint64_t)waitMs * NSEC_PER_MSEC, &patience);
++			bool done = drawnBy(rec, began + patience);
++			absolutetime_to_nanoseconds(mach_absolute_time() - began, &waitNs);
++			if (!done) {
++				bool replaced;
++				IOLockLock(fLock);
++				replaced = fDirty;
++				if (!fDirty) {
++					memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++					fDirty = true;
++				}
++				for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++					OSSafeReleaseNULL(fPresentRef[i]);
++				}
++				fPresentBusy = false;
++				IOLockUnlock(fLock);
++				notePresent(false, false, began);
++				ftraceNote(0, 0, replaced ? 1 : 0, true, waitNs);
++				continue;
++			}
++			ftraceNote(0, 1, 0, true, waitNs);
++		}
+ 		bool copied = present(rec);
+ 		notePresent(true, copied, began);
+ 		IOLockLock(fLock);
+@@ -1569,6 +1687,29 @@ AppleCLCD::statsReport(void)
+ 			absolutetime_to_nanoseconds(copyMax, &maxNs);
+ 			IOLog("SWEET FB copy: %u copies, avg %llu us, max %llu us\n", copies, avgNs / 1000, maxNs / 1000);
+ 		}
++		/* 0184 (sweetx bit 0x02): what the ticks did with the frames this second; nothing while idle */
++		if (fFtrace) {
++			uint32_t ftLate, ftCaught, ftReplaced, ftWaits;
++			uint64_t ftWaitSum, ftWaitMax;
++			uint64_t ticksNow = __atomic_load_n(&fVsyncCount, __ATOMIC_RELAXED);
++			uint64_t ticks = ticksNow - fFtTicks;
++			fFtTicks = ticksNow;
++			IOLockLock(fStatLock);
++			ftLate = fFtLate;
++			ftCaught = fFtCaught;
++			ftReplaced = fFtReplaced;
++			ftWaits = fFtWaits;
++			ftWaitSum = fFtWaitSum;
++			ftWaitMax = fFtWaitMax;
++			fFtLate = fFtCaught = fFtReplaced = fFtWaits = 0;
++			fFtWaitSum = fFtWaitMax = 0;
++			IOLockUnlock(fStatLock);
++			if (swaps != 0 || presents != 0 || ftLate != 0 || ftReplaced != 0) {
++				IOLog("SWEET FTRACE: ticks=%llu presents=%u late=%u caught=%u waits=%u wait_avg_us=%llu "
++				    "wait_max_us=%llu replaced=%u late_ms=%u\n", ticks, presents, ftLate, ftCaught, ftWaits,
++				    ftWaits != 0 ? ftWaitSum / ftWaits / 1000 : 0, ftWaitMax / 1000, ftReplaced, fLateMs);
++			}
++		}
+ 		/*
+ 		 * 0143: SWEET THERM once every 5 s (sweettherm=0 off). The maps are taken here, on the
+ 		 * first tick, and the first read is the fifth, so nothing touches the TSENS blocks
+@@ -2142,6 +2283,7 @@ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++	bool replaced = fDirty;                 /* 0184: the frame pending was never shown */
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+@@ -2160,6 +2302,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 		fStatLastSwap = now;
+ 		fStatSwaps++;
++		if (fFtrace && replaced) {
++			fFtReplaced++;          /* 0184 (sweetx bit 0x02) */
++		}
+ 		IOLockUnlock(fStatLock);
+ 	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -2190,6 +2335,35 @@ AppleCLCD::drawn(const uint8_t *rec)
+ 	return done;
+ }
+ 
++/*
++ * 0184 (sweetx bit 0x01): drawn(), waiting for each surface's fence until `deadline` (mach time),
++ * rounded up to the next ms per surface, so at most 1 ms past it plus one 200 us look. Presenter
++ * thread only, with no lock of ours held: topaz_surface_drawn() lets go of gGPULock between looks.
++ */
++bool
++AppleCLCD::drawnBy(const uint8_t *rec, uint64_t deadline)
++{
++	uint32_t mask = get32(rec, 0x104);
++	bool done = true;
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS && done; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (s != NULL && s->drawn != 0) {
++			uint64_t now = mach_absolute_time(), ns = 0;
++			if (deadline > now) {
++				absolutetime_to_nanoseconds(deadline - now, &ns);
++			}
++			done = topaz_surface_drawn(s, (ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
++		}
++		OSSafeReleaseNULL(s);
++	}
++	return done;
++}
++
+ /*
+  * The display's modes, the way CoreAnimation reads them (properties TimingElements and
+  * ColorElements; the current one is block 0x40 of selector 79): one timing, the presented size
