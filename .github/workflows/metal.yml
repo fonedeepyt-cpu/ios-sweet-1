@@ -1,0 +1,26 @@
+name: metal
+
+on:
+  workflow_dispatch:
+
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: brew install meson ninja bison gpatch
+      - name: Build Metal driver + payload
+        env:
+          METAL_WORK: ${{ github.workspace }}/metal-build
+        run: bash tools/metal-build.sh all
+      - name: Show payload
+        run: find metal-build/pay -type f -printf '%p %s\n' | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-payload
+          path: |
+            metal-build/pay
+            metal-build/obj
+          retention-days: 90
