@@ -1,0 +1,2413 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7c1b1a3..bfe95b2 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,11 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/sweet_haptic.c			standard
++bsd/dev/sweet_amp.c			standard
++bsd/dev/sweet_aw2032.c			standard
++bsd/dev/sweet_pcm_dev.c			standard
++bsd/dev/sweet_audiohal.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/sweet_amp.c b/bsd/dev/sweet_amp.c
+new file mode 100644
+index 0000000..5f177b3
+--- /dev/null
++++ b/bsd/dev/sweet_amp.c
+@@ -0,0 +1,470 @@
++/*
++ * 0197: speaker amplifier probe (audio milestone 3 groundwork, docs/audio-plan.md). Read only.
++ *
++ * Sweet's two Awinic AW882xx smart PAs (Xiaomi DT aw882xx_smartpa@34 "TOP" and @35 "BOT", channel 0
++ * and 1) sit on QUP0 SE4 (qupv3_se4_i2c, i2c@0x890000, SDA/SCL GPIO 53/54 = qup04), resets on TLMM
++ * GPIO 64 and 72 (low = reset), interrupts GPIO 93 and 56. The I2S/MI2S audio comes from the ADSP
++ * (not booted by this kernel), so nothing can be heard yet: this only checks that the bus and the
++ * amps answer, as the step before the AFE/MI2S path.
++ *
++ *   sweetamp=1  about 50 s after boot: SE4 clocks + pins, each amp out of reset for 20 ms, chip ID
++ *               (reg 0x00, 16 bit) and status registers 0x01..0x05 read, then back into reset, the
++ *               pins restored to what the bootloader left. Nothing is written to the amps (after a
++ *               reset they power up in power-down state: no output stage running).
++ *
++ * The GENI I2C engine is a copy of bsd/dev/sweet_haptic.c's (Linux i2c-qcom-geni FIFO mode). The
++ * probe stops at the first unexpected state (SE4 without I2C firmware, a busy engine, an I2C error).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++void sweet_amp_init(void);
++
++#define AMP_SE_PA        0x00890000u   /* QUP0 SE4: qupv3_se4_i2c, i2c@0x890000 */
++#define AMP_GCC_PA       0x00100000u
++#define AMP_NORTH_PA     0x03900000u   /* TLMM NORTH tile: GPIO 64, 72 (amp resets), 93 */
++#define AMP_WEST_PA      0x03500000u   /* TLMM WEST tile: GPIO 53, 54 (SE4 I2C, qup04 = mux 2), 56 */
++#define AMP_GCC_VOTE     0x5200cu
++#define AMP_RCG          0x174f4u      /* gcc_qupv3_wrap0_s4_clk_src (gcc-sm7150.c) */
++#define AMP_CBCR         0x174f0u      /* gcc_qupv3_wrap0_s4_clk, vote bit 14 */
++#define AMP_GPIO_CFG(n)  ((uint32_t)(n) * 0x1000u)
++#define AMP_GPIO_IO(n)   (AMP_GPIO_CFG(n) + 4u)
++
++#define SE_STATUS       0x040u
++#define SE_MCLK         0x048u
++#define SE_FW           0x068u
++#define SE_CLK_SEL      0x07cu
++#define SE_DMA          0x258u
++#define SE_TX_LEN       0x26cu
++#define SE_RX_LEN       0x270u
++#define SE_SCL          0x278u
++#define SE_CMD          0x600u
++#define SE_CTRL         0x604u
++#define SE_IRQ          0x610u
++#define SE_IRQ_EN       0x614u
++#define SE_IRQ_CLR      0x618u
++#define SE_TX           0x700u
++#define SE_RX           0x780u
++#define SE_TX_COUNT     0x800u
++#define SE_RX_COUNT     0x804u
++#define SE_HW_TX        0xe24u
++#define SE_HW_RX        0xe28u
++#define SE_TX_WM        0x80cu
++#define SE_RX_WM_IRQ    (1u << 26)
++#define SE_RX_LAST      (1u << 27)
++#define SE_TX_WM_IRQ    (1u << 30)
++#define SE_DONE         (1u << 0)
++#define SE_NACK         (1u << 10)
++#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | \
++                         (1u << 13) | (3u << 24) | (3u << 28))
++#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
++/* geni_se_config_packing(8, 4, true, true, true): start bits 7/15/23/31,
++ * MSB-to-LSB, length 8, STOP only on vector 3. FIFO bytes remain LSB first. */
++#define SE_PACK0        0x0007f8feu
++#define SE_PACK1        0x000ffefeu
++
++
++static struct {
++	vm_offset_t se, gcc, gpio;
++	bool started, dead, probing;
++	uint32_t irq_status, irq_last;
++	unsigned sent, got;
++	int stage;
++} as;
++static int amp_sleep_chan;
++
++static uint32_t
++amp_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++amp_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++amp_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&amp_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++amp_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(amp_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++amp_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	uint32_t off = AMP_GPIO_CFG(pin);
++	uint32_t cfg = amp_rd(as.gpio, off);
++	if (out) {
++		/* Set the desired latch before enabling output (reset is active low). */
++		amp_wr(as.gpio, AMP_GPIO_IO(pin),
++		    (amp_rd(as.gpio, AMP_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	amp_wr(as.gpio, off, cfg);
++}
++
++/* Called only for a transfer started by this driver, including a stretched TX. */
++static void
++amp_abort(void)
++{
++	amp_wr(as.se, SE_CTRL, 2); /* abort M command, release held bus */
++	bool done = false;
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (amp_rd(as.se, SE_IRQ) & (1u << 5)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done || !amp_wait_clear(as.se, SE_STATUS, 1u)) {
++		as.dead = true;
++		printf("SWEET AMP: abort failed status=%#x irq=%#x; stopping\n",
++		    amp_rd(as.se, SE_STATUS), amp_rd(as.se, SE_IRQ));
++	}
++	/* Bound drain even if the hardware reports an impossible FIFO count. */
++	for (unsigned i = 0; i < 64 && (amp_rd(as.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)amp_rd(as.se, SE_RX);
++	}
++	amp_wr(as.se, SE_IRQ_CLR, 0xffffffffu);
++	if (amp_rd(as.se, SE_TX_COUNT) & 0xfffffffu) {
++		as.dead = true;
++		printf("SWEET AMP: TX FIFO not empty after abort; stopping\n");
++	}
++}
++
++/* Keep all observed bits for diagnostics, even if a watermark was cleared. */
++static uint32_t
++amp_irq(void)
++{
++	as.irq_last = amp_rd(as.se, SE_IRQ);
++	as.irq_status |= as.irq_last;
++	return as.irq_last;
++}
++
++/* One Linux-style FIFO message. TX is at most 3 bytes; RX at most 90. */
++static int
++amp_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
++    unsigned nr, bool stretch)
++{
++	if (as.dead || nt > 3 || nr > 90 || (nt && nr) || (!nt && !nr)) {
++		return EIO;
++	}
++	if (!amp_wait_clear(as.se, SE_STATUS, 1u)) {
++		as.dead = true; /* no other SE4 owner is supported */
++		return EBUSY;
++	}
++	amp_wr(as.se, SE_IRQ_CLR, 0xffffffffu);
++	amp_wr(as.se, SE_TX_WM, nt ? 1u : 0u);
++	amp_wr(as.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
++	amp_wr(as.se, SE_CMD, ((nr ? 2u : 1u) << 27) |
++	    ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
++	int err = ETIMEDOUT;
++	for (unsigned i = 0; i < 20000; ++i) {
++		uint32_t irq = amp_irq();
++		if (irq & SE_ERRORS) {
++			err = (irq & SE_NACK) ? ENXIO : EIO;
++			/* A completed NACK is normal during address probing. Aborting an
++			 * idle sequencer may never produce ABORT_DONE. Wait for completion
++			 * and leave a clean idle engine available for the other IC. */
++			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
++				delay(1);
++				irq = amp_irq();
++			}
++			if ((irq & SE_DONE) && !(amp_rd(as.se, SE_STATUS) & 1u) &&
++			    !(amp_rd(as.se, SE_TX_COUNT) & 0xfffffffu) &&
++			    !(amp_rd(as.se, SE_RX_COUNT) & 0x1ffffffu)) {
++				amp_wr(as.se, SE_IRQ_CLR, irq);
++				return err;
++			}
++			break;
++		}
++		if (nt && !as.sent && (irq & SE_TX_WM_IRQ)) {
++			uint32_t word = 0;
++			for (unsigned j = 0; j < nt; ++j) {
++				word |= (uint32_t)tx[j] << (8u * j);
++			}
++			amp_wr(as.se, SE_TX, word);
++			as.sent = nt;
++			amp_wr(as.se, SE_TX_WM, 0);
++		}
++		uint32_t count = amp_rd(as.se, SE_RX_COUNT) & 0x1ffffffu;
++		if (count > 64 || count > (nr - as.got + 3u) / 4u) {
++			err = EIO;
++			break;
++		}
++		while (count--) {
++			uint32_t word = amp_rd(as.se, SE_RX);
++			for (unsigned j = 0; j < 4 && as.got < nr; ++j) {
++				rx[as.got++] = (uint8_t)(word >> (8u * j));
++			}
++		}
++		/* DONE is checked after draining RX, so final short words aren't lost. */
++		if (irq & SE_DONE) {
++			/* Re-sample after the final drain; a late error must beat DONE. */
++			irq = amp_irq();
++			if (irq & SE_ERRORS) {
++				continue;
++			}
++			amp_wr(as.se, SE_IRQ_CLR, irq);
++			if (as.got == nr && as.sent == nt) {
++				return 0;
++			}
++			err = EIO;
++			break;
++		}
++		/* Preserve DONE/errors if they arrive during this iteration. */
++		amp_wr(as.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		delay(1);
++	}
++	amp_abort();
++	return err;
++}
++
++static int
++amp_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
++    unsigned nr, bool stretch)
++{
++	as.irq_status = as.irq_last = 0;
++	as.sent = as.got = 0;
++	int err = amp_msg_run(addr, tx, nt, rx, nr, stretch);
++	if (as.probing) {
++		printf("SWEET AMP: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
++		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
++		    err, as.irq_last, as.irq_status, as.sent, as.got,
++		    amp_rd(as.se, SE_STATUS));
++	}
++	return err;
++}
++
++static int
++amp_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
++{
++	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
++	int err = amp_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
++	    NULL, 0, true);
++	if (err) {
++		return err;
++	}
++	/* STOP_STRETCH on the pointer write retains the bus for a repeated START. */
++	return amp_msg(addr, NULL, 0, buf, len, false);
++}
++
++static bool
++amp_clocks(void)
++{
++	/* wrapper0 m_ahb/s_ahb/core/core2x (bits 6-9) and wrap0 s4 (bit 14); BT votes 6, 7 and s3 */
++	uint32_t mask = (0x0fu << 6) | (1u << 14);
++	amp_wr(as.gcc, AMP_GCC_VOTE, amp_rd(as.gcc, AMP_GCC_VOTE) | mask);
++	uint32_t dfs = amp_rd(as.gcc, AMP_RCG + 0x14u);
++	uint32_t cfg = amp_rd(as.gcc, AMP_RCG + 4u);
++	printf("SWEET AMP: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
++	    amp_rd(as.gcc, AMP_GCC_VOTE), amp_rd(as.gcc, AMP_RCG), cfg, dfs);
++	if (dfs & 1u) {
++		cfg = amp_rd(as.gcc, AMP_RCG + 0x1cu);
++		if ((cfg & 0x371fu) != 1u) {
++			printf("SWEET AMP: DFS level0=%#x is not XO/1; stop\n", cfg);
++			return false;
++		}
++	} else {
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;   /* XO, divider 1: 19.2 MHz */
++		amp_wr(as.gcc, AMP_RCG + 4u, cfg);
++		amp_wr(as.gcc, AMP_RCG, amp_rd(as.gcc, AMP_RCG) | 1u);
++		if (!amp_wait_clear(as.gcc, AMP_RCG, 1u)) {
++			printf("SWEET AMP: RCG update timeout\n");
++			return false;
++		}
++	}
++	const uint32_t branches[] = {0x17004, 0x17008, 0x1700c, 0x17014, AMP_CBCR};
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		if (!amp_wait_clear(as.gcc, branches[i], 1u << 31)) {
++			printf("SWEET AMP: GCC branch %#x halted (%#x)\n", branches[i], amp_rd(as.gcc, branches[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++amp_se_init(void)
++{
++	uint32_t fw = amp_rd(as.se, SE_FW);
++	uint32_t tx = amp_rd(as.se, SE_HW_TX), rx = amp_rd(as.se, SE_HW_RX);
++	printf("SWEET AMP: se9 fw=%#x proto=%u status=%#x tx=%#x rx=%#x\n",
++	    fw, (fw >> 8) & 0xffu, amp_rd(as.se, SE_STATUS), tx, rx);
++	if (((fw >> 8) & 0xffu) != 3u || (amp_rd(as.se, 0x64) & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
++	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
++		printf("SWEET AMP: SE4 has no ABL-loaded I2C firmware / 32-bit FIFOs; stop\n");
++		return false;
++	}
++	if (amp_rd(as.se, SE_STATUS) & 0x1001u) {
++		printf("SWEET AMP: SE4 already busy; stop\n");
++		return false;
++	}
++	amp_wr(as.se, 0xe18, 0);
++	amp_wr(as.se, 0xe1c, 0);
++	amp_wr(as.se, 0x644, 0);
++	amp_wr(as.se, SE_IRQ_CLR, 0xffffffffu);
++	amp_wr(as.se, 0x648, 0xffffffffu);
++	amp_wr(as.se, SE_DMA, 0);
++	amp_wr(as.se, 0x28, amp_rd(as.se, 0x28) | 0x7fu);
++	amp_wr(as.se, 0xe30, amp_rd(as.se, 0xe30) | 0x0fu);
++	amp_wr(as.se, 0x24, 0x7f);
++	amp_wr(as.se, 0x20, 1);
++	amp_wr(as.se, SE_CLK_SEL, 0);
++	amp_wr(as.se, SE_MCLK, (7u << 4) | 1u);
++	amp_wr(as.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
++	amp_wr(as.se, 0x254, 0);
++	amp_wr(as.se, 0x260, SE_PACK0);
++	amp_wr(as.se, 0x264, SE_PACK1);
++	amp_wr(as.se, 0x284, SE_PACK0);
++	amp_wr(as.se, 0x288, SE_PACK1);
++	amp_wr(as.se, SE_TX_WM, 0);
++	amp_wr(as.se, 0x810, 0);
++	amp_wr(as.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
++	amp_wr(as.se, SE_IRQ_EN, SE_EVENTS);
++	if (amp_rd(as.se, 0x260) != SE_PACK0 || amp_rd(as.se, 0x264) != SE_PACK1 ||
++	    (amp_rd(as.se, SE_TX_COUNT) & 0xfffffffu) || (amp_rd(as.se, SE_RX_COUNT) & 0x1ffffffu)) {
++		printf("SWEET AMP: SE4 setup readback mismatch / inherited FIFO data; stop\n");
++		return false;
++	}
++	return true;
++}
++
++
++/* ---------------------------------------------------------------- AW882xx */
++
++static const struct {
++	const char *name;
++	uint8_t addr;
++	unsigned reset_gpio;
++} amp_chips[] = {
++	{"TOP", 0x34, 64},
++	{"BOT", 0x35, 72},
++};
++
++static void
++amp_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	amp_wait(50000);    /* after the UI is up */
++	as.gcc = ml_io_map(AMP_GCC_PA, 0x90000);
++	as.gpio = ml_io_map(AMP_WEST_PA, 0x80000);   /* gpio 53/54 */
++	vm_offset_t north = ml_io_map(AMP_NORTH_PA, 0x80000);   /* gpio 64/72 */
++	as.se = ml_io_map(AMP_SE_PA, 0x4000);
++	if (!as.gcc || !as.gpio || !north || !as.se) {
++		printf("SWEET AMP: mapping failed\n");
++		goto out;
++	}
++	uint32_t cfg53 = amp_rd(as.gpio, AMP_GPIO_CFG(53)), cfg54 = amp_rd(as.gpio, AMP_GPIO_CFG(54));
++	uint32_t rcfg[2], rio[2];
++	for (unsigned i = 0; i < 2; i++) {
++		rcfg[i] = amp_rd(north, AMP_GPIO_CFG(amp_chips[i].reset_gpio));
++		rio[i] = amp_rd(north, AMP_GPIO_IO(amp_chips[i].reset_gpio));
++	}
++	printf("SWEET AMP: before: gpio53 cfg %#x gpio54 cfg %#x; reset gpio64 cfg %#x io %#x, gpio72 cfg %#x io %#x\n",
++	    cfg53, cfg54, rcfg[0], rio[0], rcfg[1], rio[1]);
++	if (!amp_clocks()) {
++		goto out;
++	}
++	/* I2C pins: function qup04 (mux 2), bias disabled (board pull-ups), 2 mA (DT qupv3_se4_i2c_active) */
++	amp_gpio(53, 2, 0, 0, false, false);
++	amp_gpio(54, 2, 0, 0, false, false);
++	if (!amp_se_init()) {
++		goto pins;
++	}
++	for (unsigned c = 0; c < 2 && !as.dead; c++) {
++		vm_offset_t keep = as.gpio;
++		as.gpio = north;
++		amp_gpio(amp_chips[c].reset_gpio, 0, 0, 0, true, false);   /* reset, then release */
++		amp_wait(2);
++		amp_gpio(amp_chips[c].reset_gpio, 0, 0, 0, true, true);
++		as.gpio = keep;
++		amp_wait(20);
++		uint8_t v[2] = {0, 0};
++		int err = amp_read(amp_chips[c].addr, 0x00, false, v, 2);
++		printf("SWEET AMP: %s @%#x: chip ID read -> %d, id %#06x\n", amp_chips[c].name, amp_chips[c].addr,
++		    err, (v[0] << 8) | v[1]);
++		if (!err) {
++			char line[96];
++			unsigned n = 0;
++			for (uint8_t r = 0x01; r <= 0x05 && n + 12 < sizeof(line); r++) {
++				uint8_t w[2] = {0, 0};
++				int e = amp_read(amp_chips[c].addr, r, false, w, 2);
++				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x=%s%04x", r, e ? "err" : "",
++				    e ? 0 : (w[0] << 8) | w[1]);
++			}
++			printf("SWEET AMP: %s regs:%s\n", amp_chips[c].name, line);
++		}
++		as.dead = false;    /* a NACK on one amp must not hide the other */
++		as.gpio = north;
++		/* back to what the bootloader left (cfg, then the level) */
++		amp_wr(north, AMP_GPIO_IO(amp_chips[c].reset_gpio), rio[c]);
++		amp_wr(north, AMP_GPIO_CFG(amp_chips[c].reset_gpio), rcfg[c]);
++		as.gpio = keep;
++	}
++pins:
++	amp_wr(as.gpio, AMP_GPIO_CFG(53), cfg53);
++	amp_wr(as.gpio, AMP_GPIO_CFG(54), cfg54);
++	printf("SWEET AMP: probe done; reset and I2C pins restored\n");
++out:
++	(void)thread_terminate(current_thread());
++}
++
++#include "sweet_amp_control.inc"
++
++void
++sweet_amp_init(void)
++{
++	int mode = 0;
++	(void)PE_parse_boot_argn("sweetamp", &mode, sizeof(mode));
++	if (mode == 2 && !as.started) {
++		as.started = true;
++		amp_control_init();
++		return;
++	}
++	if (mode <= 0 || as.started) {
++		return;
++	}
++	as.started = true;
++	thread_t th;
++	if (kernel_thread_start(amp_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++		printf("SWEET AMP: probe armed (50 s)\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_amp_control.inc b/bsd/dev/sweet_amp_control.inc
+new file mode 100644
+index 0000000..dd78db4
+--- /dev/null
++++ b/bsd/dev/sweet_amp_control.inc
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: MIT */
++/* 0214: opt-in speaker controller, root-only, one owner. Kernel polls amplifier
++ * faults and resets both PAs if its owner's heartbeat is absent for 3 seconds.
++ * Device close also stops and resets both. No PCM or vendor data in the kernel.
++ * sweetamp=2 selects this controller; sweetamp=1 retains the old ID-only probe. */
++#include <sys/proc.h>
++#include <kern/locks.h>
++#include "sweet_aw2032.h"
++#include "sweet_amp_ctl.h"
++static LCK_GRP_DECLARE(amp_control_group,"sweet_amp_control");
++static LCK_MTX_DECLARE(amp_control_lock,&amp_control_group);
++static struct {
++    vm_offset_t north;
++    struct sweet_aw2032 amp[2];
++    struct sweet_amp_profile profile[2];
++    uint32_t saved[6],saved_io[6];
++    uint32_t loaded,prepared,active,expired;
++    uint64_t deadline;
++    bool ready,claimed,opened;
++    int owner;
++} ac;
++static const unsigned amp_control_pins[]={49,50,51,52,53,54};
++static void amp_control_deadline(void)
++{clock_interval_to_deadline(3000,NSEC_PER_MSEC,&ac.deadline);}
++static int amp_control_read(void *ctx,uint8_t reg,uint16_t *v)
++{
++    unsigned c=(unsigned)(uintptr_t)ctx;uint8_t b[2]={0,0};
++    int e=amp_read(amp_chips[c].addr,reg,false,b,2);if(e)return e;
++    *v=(uint16_t)((b[0]<<8)|b[1]);return 0;
++}
++static int amp_control_write(void *ctx,uint8_t reg,uint16_t v)
++{
++    unsigned c=(unsigned)(uintptr_t)ctx;
++    uint8_t b[3]={reg,(uint8_t)(v>>8),(uint8_t)v};
++    return amp_msg(amp_chips[c].addr,b,3,NULL,0,false);
++}
++static int amp_control_reset(void *ctx,int asserted)
++{
++    unsigned c=(unsigned)(uintptr_t)ctx;if(!ac.north)return ENODEV;
++    vm_offset_t keep=as.gpio;as.gpio=ac.north;
++    amp_gpio(amp_chips[c].reset_gpio,0,0,0,true,!asserted);as.gpio=keep;
++    uint32_t want=asserted?0:2;
++    return (amp_rd(ac.north,AMP_GPIO_IO(amp_chips[c].reset_gpio))&2)==want?0:EIO;
++}
++static void amp_control_sleep(void *ctx __unused,unsigned ms){amp_wait(ms);}
++static void amp_control_stop(void)
++{
++    for(unsigned c=0;c<2;c++){
++        if(ac.amp[c].io.reset)sweet_aw2032_stop(&ac.amp[c]);
++        else if(ac.north)(void)amp_control_reset((void *)(uintptr_t)c,1);
++    }
++    ac.prepared=ac.active=0;
++    if(ac.claimed){
++        for(unsigned i=0;i<6;i++){
++            amp_wr(as.gpio,AMP_GPIO_IO(amp_control_pins[i]),ac.saved_io[i]);
++            amp_wr(as.gpio,AMP_GPIO_CFG(amp_control_pins[i]),ac.saved[i]);
++        }
++        ac.claimed=false;
++    }
++}
++static int amp_control_bus(void)
++{
++    if(as.dead)return EIO;
++    if(!ac.ready){
++        as.gcc=ml_io_map(AMP_GCC_PA,0x90000);
++        as.gpio=ml_io_map(AMP_WEST_PA,0x80000);
++        ac.north=ml_io_map(AMP_NORTH_PA,0x80000);
++        as.se=ml_io_map(AMP_SE_PA,0x4000);
++        if(!as.gcc || !as.gpio || !ac.north || !as.se)return ENOMEM;
++        ac.ready=true;
++    }
++    if(ac.claimed)return 0;
++    if(!amp_clocks())return EIO;
++    for(unsigned i=0;i<6;i++){
++        ac.saved[i]=amp_rd(as.gpio,AMP_GPIO_CFG(amp_control_pins[i]));
++        ac.saved_io[i]=amp_rd(as.gpio,AMP_GPIO_IO(amp_control_pins[i]));
++    }
++    ac.claimed=true;
++    amp_gpio(53,2,0,0,false,false);amp_gpio(54,2,0,0,false,false);
++    if(!amp_se_init()){amp_control_stop();return EIO;}
++    /* Stock SM7150 pinctrl: mux1, bias disabled, 8mA PRI_MI2S on WEST pins. */
++    for(unsigned i=0;i<4;i++){
++        bool output=amp_control_pins[i]!=52; /* exact Sweet DT: 49/50/51 output-high,52 input-enable */
++        amp_gpio(amp_control_pins[i],1,0,3,output,output);
++        uint32_t want=0xc4u|(output?0x200u:0u);
++        if((amp_rd(as.gpio,AMP_GPIO_CFG(amp_control_pins[i]))&0x3ffu)!=want){amp_control_stop();return EIO;}
++    }
++    for(unsigned c=0;c<2;c++)if(amp_control_reset((void *)(uintptr_t)c,1)){amp_control_stop();return EIO;}
++    return 0;
++}
++static int amp_control_open(dev_t d __unused,int f __unused,int t __unused,struct proc *p)
++{
++    if(!p)return EPERM;
++    lck_mtx_lock(&amp_control_lock);
++    int e=ac.opened?EBUSY:0;
++    if(!e){ac.opened=true;ac.owner=proc_pid(p);ac.loaded=0;ac.expired=0;amp_control_deadline();}
++    lck_mtx_unlock(&amp_control_lock);return e;
++}
++static int amp_control_close(dev_t d __unused,int f __unused,int t __unused,struct proc *p __unused)
++{
++    lck_mtx_lock(&amp_control_lock);amp_control_stop();ac.opened=false;ac.owner=0;ac.loaded=0;
++    lck_mtx_unlock(&amp_control_lock);return 0;
++}
++static int amp_control_ioctl(dev_t d __unused,u_long cmd,caddr_t data,int f __unused,struct proc *p)
++{
++    if(!p)return EPERM;
++    int e=0;lck_mtx_lock(&amp_control_lock);
++    if(!ac.opened || ac.owner!=proc_pid(p)){e=EPERM;goto out;}
++    if(ac.prepared && mach_absolute_time()>=ac.deadline){amp_control_stop();++ac.expired;}
++    switch(cmd){
++    case SWEET_AMP_LOAD:{
++        struct sweet_amp_profile *v=(void *)data;
++        if(ac.prepared || v->channel>1 || !v->count || v->count>SWEET_AMP_PROFILE_MAX){e=EINVAL;break;}
++        ac.profile[v->channel]=*v;ac.loaded|=1u<<v->channel;break;
++    }
++    case SWEET_AMP_PREPARE:{
++        uint32_t mask=*(uint32_t *)data;
++        if(!mask || (mask&~3u) || (ac.loaded&mask)!=mask || ac.expired){e=EINVAL;break;}
++        if(ac.prepared){e=EBUSY;break;}
++        e=amp_control_bus();if(e)break;
++        for(unsigned c=0;c<2;c++)if(mask&(1u<<c)){
++            struct sweet_aw_io io={(void *)(uintptr_t)c,amp_control_read,amp_control_write,amp_control_reset,amp_control_sleep};
++            struct sweet_aw_profile v={ac.profile[c].records,ac.profile[c].count};
++            if(sweet_aw2032_prepare(&ac.amp[c],&io,&v)){e=EIO;break;}
++        }
++        if(e)amp_control_stop();else{ac.prepared=mask;amp_control_deadline();}
++        break;
++    }
++    case SWEET_AMP_HEARTBEAT:
++        if(ac.expired){e=ETIMEDOUT;break;}amp_control_deadline();break;
++    case SWEET_AMP_START:{
++        struct sweet_amp_start *v=(void *)data;
++        if(!v->channels || (v->channels&~ac.prepared) || ac.expired || ac.active){e=EINVAL;break;}
++        for(unsigned c=0;c<2;c++)if(v->channels&(1u<<c)){
++            if(sweet_aw2032_start(&ac.amp[c],v->attenuation_eighth_db)){e=EIO;break;}
++        }
++        if(e)amp_control_stop();else{ac.active=v->channels;amp_control_deadline();}
++        break;
++    }
++    case SWEET_AMP_STOP:amp_control_stop();break;
++    case SWEET_AMP_STATUS:{
++        struct sweet_amp_status *v=(void *)data;memset(v,0,sizeof(*v));
++        v->prepared=ac.prepared;v->active=ac.active;v->expired=ac.expired;v->bus_dead=as.dead;
++        for(unsigned c=0;c<2;c++)v->sysst[c]=ac.amp[c].last_status;break;
++    }
++    default:e=ENOTTY;break;
++    }
++out:lck_mtx_unlock(&amp_control_lock);return e;
++}
++static const struct cdevsw amp_control_cdevsw={
++    .d_open=amp_control_open,.d_close=amp_control_close,.d_read=eno_rdwrt,.d_write=eno_rdwrt,
++    .d_ioctl=amp_control_ioctl,.d_stop=eno_stop,.d_reset=eno_reset,.d_ttys=NULL,
++    .d_select=eno_select,.d_mmap=eno_mmap,.d_strategy=eno_strat,.d_reserved_1=eno_getc,.d_reserved_2=eno_putc,.d_type=0,
++};
++static void amp_control_watch(void *arg __unused,wait_result_t wr __unused)
++{
++    for(;;){
++        amp_wait(50);lck_mtx_lock(&amp_control_lock);
++        if(ac.prepared && mach_absolute_time()>=ac.deadline){
++            amp_control_stop();++ac.expired;printf("SWEET AMP: heartbeat expired; both amps reset\n");
++        }else if(ac.active){
++            for(unsigned c=0;c<2;c++)if((ac.active&(1u<<c)) && sweet_aw2032_poll(&ac.amp[c])){
++                printf("SWEET AMP: channel %u clock/fault check failed (%#x); both amps reset\n",c,ac.amp[c].last_status);
++                amp_control_stop();++ac.expired;break;
++            }
++        }
++        lck_mtx_unlock(&amp_control_lock);
++    }
++}
++extern void sweet_pcm_dev_init(void);
++static void amp_control_init(void)
++{
++    sweet_pcm_dev_init();
++    /* Start the watchdog before publishing a device that can enable output. */
++    thread_t th;if(kernel_thread_start(amp_control_watch,NULL,&th)!=KERN_SUCCESS){printf("SWEET AMP: no watchdog; controller disabled\n");return;}
++    thread_deallocate(th);
++    int major=cdevsw_add(-1,&amp_control_cdevsw);
++    if(major<0){printf("SWEET AMP: controller registration failed\n");return;}
++    if(!devfs_make_node(makedev(major,0),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0600,"sweet-amp")){
++        printf("SWEET AMP: no device node; controller disabled\n");return;
++    }
++    printf("SWEET AMP: /dev/sweet-amp ready; heartbeat 3000ms, faults polled50ms\n");
++}
+diff --git a/bsd/dev/sweet_amp_ctl.h b/bsd/dev/sweet_amp_ctl.h
+new file mode 100644
+index 0000000..d150a71
+--- /dev/null
++++ b/bsd/dev/sweet_amp_ctl.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef SWEET_AMP_CTL_H
++#define SWEET_AMP_CTL_H
++#ifdef KERNEL
++#include <sys/types.h>
++#include <sys/ioccom.h>
++#else
++#include <stdint.h>
++#include <sys/ioctl.h>
++#endif
++#define SWEET_AMP_DEVICE "/dev/sweet-amp"
++#define SWEET_AMP_PROFILE_MAX 64u
++struct sweet_amp_profile {uint32_t channel,count;uint8_t records[SWEET_AMP_PROFILE_MAX*4];};
++struct sweet_amp_start {uint32_t channels,attenuation_eighth_db;};
++struct sweet_amp_status {uint32_t prepared,active,expired,bus_dead;uint32_t sysst[2];};
++#define SWEET_AMP_LOAD _IOW('A',1,struct sweet_amp_profile)
++#define SWEET_AMP_PREPARE _IOW('A',2,uint32_t)
++#define SWEET_AMP_HEARTBEAT _IO('A',3)
++#define SWEET_AMP_START _IOW('A',4,struct sweet_amp_start)
++#define SWEET_AMP_STOP _IO('A',5)
++#define SWEET_AMP_STATUS _IOR('A',6,struct sweet_amp_status)
++#endif
+diff --git a/bsd/dev/sweet_audiohal.c b/bsd/dev/sweet_audiohal.c
+new file mode 100644
+index 0000000..8eafa12
+--- /dev/null
++++ b/bsd/dev/sweet_audiohal.c
+@@ -0,0 +1,171 @@
++/*
++ * 0196: iOS's VirtualAudio HAL plug-in back in /Library/Audio/Plug-Ins/HAL.
++ *
++ * Image v12 (2026-10-17) moved VirtualAudio.plugin to /Library/Audio/Plug-Ins/HAL.disabled: with no
++ * audio device at all it crashed mediaserverd (no default virtual device 'vdef'). Since 0160 the
++ * SweetAudio.driver HAL plug-in (userspace/audio) gives CoreAudio its Speaker, Hawking (mic), Actuator
++ * (haptics) and Codec devices, but without VirtualAudio iOS has no routes on top of them: the
++ * Actuator is never played (0195: "serving /dev/sweet-haptic (0 frames)") and Bluetooth A2DP has no
++ * output to route to. The sunfish port (Pixel 4a, SM7150; ios-flame docs/features/audio.md
++ * 2026-10-30 au1/U11 and haptics.md hp3) found the same: VirtualAudio + its RedwoodAudio-derived
++ * plug-in = AirPods play music and iOS haptics reach the motor; VirtualAudio only creates devices
++ * for the UIDs "Actuator" and "Null_Device".
++ *
++ *   sweetvaudio=1  move HAL.disabled/VirtualAudio.plugin -> HAL/ (only while SweetAudio.driver is
++ *                  installed), before mediaserverd scans the folder; if mediaserverd already runs,
++ *                  it is killed once so launchd restarts it with the plug-in
++ *   sweetvaudio=0  move it back to HAL.disabled (the pre-0196 state)
++ *   absent         nothing is moved; the state is only logged
++ * The move is on disk (persists). Undo by hand over SSH:
++ *   mv /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin /Library/Audio/Plug-Ins/HAL.disabled/
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/proc_internal.h>
++#include <sys/signal.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++
++extern int sweet_vfs_rename(const char *from, const char *to);
++extern int sweet_vfs_mkdir(const char *path, int mode);
++extern kern_return_t thread_terminate(thread_t);
++void sweet_audiohal_init(void);
++
++#define VA_ON       "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin"
++#define VA_OFF      "/Library/Audio/Plug-Ins/HAL.disabled/VirtualAudio.plugin"
++#define VA_HAL_DIR  "/Library/Audio/Plug-Ins/HAL"
++#define VA_OFF_DIR  "/Library/Audio/Plug-Ins/HAL.disabled"
++#define SWEET_DRV   "/System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver/SweetAudio"
++#define BT_DRV      "/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"
++
++static int ah_mode = -1;
++static int ah_chan;
++
++static void
++ah_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ah_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++ah_exists(const char *path)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
++		return false;
++	}
++	vnode_put(vp);
++	return true;
++}
++
++/* pid of the first process with this name, 0 if none */
++static int
++ah_find(const char *name)
++{
++	for (int pid = 1; pid < 4096; pid++) {
++		proc_t p = proc_find(pid);
++		if (p == PROC_NULL) {
++			continue;
++		}
++		bool match = strcmp(proc_best_name(p), name) == 0;
++		proc_rele(p);
++		if (match) {
++			return pid;
++		}
++	}
++	return 0;
++}
++
++static void
++ah_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	/* the root file system: poll for it (we start from the UFS driver, before mountroot) */
++	unsigned waited = 0;
++	while (rootvnode == NULLVP && waited < 120000) {
++		ah_sleep(20);
++		waited += 20;
++	}
++	if (rootvnode == NULLVP) {
++		printf("SWEET AUDIOHAL: no root file system after 120 s\n");
++		goto out;
++	}
++	int err = 0;
++	bool on = false, off = false;
++	for (unsigned tries = 0; tries < 600; tries++) {
++		on = ah_exists(VA_ON);
++		off = ah_exists(VA_OFF);
++		bool drv = ah_exists(SWEET_DRV), bt = ah_exists(BT_DRV);
++		if (tries == 0) {
++			printf("SWEET AUDIOHAL: VirtualAudio in HAL %d, in HAL.disabled %d; SweetAudio.driver %d, "
++			    "BTAudioHALPlugin %d; sweetvaudio=%d; mediaserverd pid %d\n",
++			    on, off, drv, bt, ah_mode, ah_find("mediaserverd"));
++		}
++		if (ah_mode < 0) {
++			goto out;
++		}
++		const char *from = NULL, *to = NULL;
++		if (ah_mode == 1 && !on && off) {
++			if (!drv) {
++				printf("SWEET AUDIOHAL: SweetAudio.driver missing: VirtualAudio left disabled "
++				    "(it crashes mediaserverd without an audio device)\n");
++				goto out;
++			}
++			(void)sweet_vfs_mkdir(VA_HAL_DIR, 0755);
++			from = VA_OFF;
++			to = VA_ON;
++		} else if (ah_mode == 0 && on && !off) {
++			(void)sweet_vfs_mkdir(VA_OFF_DIR, 0755);
++			from = VA_ON;
++			to = VA_OFF;
++		} else {
++			printf("SWEET AUDIOHAL: nothing to move (sweetvaudio=%d, in HAL %d, in HAL.disabled %d)\n",
++			    ah_mode, on, off);
++			goto out;
++		}
++		err = sweet_vfs_rename(from, to);
++		if (err == 0) {
++			int pid = ah_find("mediaserverd");
++			printf("SWEET AUDIOHAL: moved %s -> %s after %u ms (try %u); mediaserverd pid %d%s\n",
++			    from, to, waited, tries, pid, pid ? ": killed, launchd restarts it" : "");
++			if (pid) {
++				proc_signal(pid, SIGKILL);
++			}
++			goto out;
++		}
++		if (tries == 0 || err != EROFS) {
++			printf("SWEET AUDIOHAL: rename %s -> %s: %d (retrying)\n", from, to, err);
++		}
++		ah_sleep(100);
++		waited += 100;
++	}
++	printf("SWEET AUDIOHAL: gave up after 60 s, last error %d\n", err);
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++sweet_audiohal_init(void)
++{
++	static bool started;
++	if (started) {
++		return;
++	}
++	started = true;
++	(void)PE_parse_boot_argn("sweetvaudio", &ah_mode, sizeof(ah_mode));
++	thread_t th;
++	if (kernel_thread_start(ah_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_aw2032.c b/bsd/dev/sweet_aw2032.c
+new file mode 100644
+index 0000000..cdea282
+--- /dev/null
++++ b/bsd/dev/sweet_aw2032.c
+@@ -0,0 +1,145 @@
++/* SPDX-License-Identifier: MIT */
++/* Functional implementation from the public Xiaomi/Awinic PID2032 register ABI:
++ * MiCode/vendor_qcom_opensource_audio-kernel 65be95690af834887f876ca6d4a46df7a0ec50ac,
++ * aw_device.c, aw_init.c, aw_pid_2032_reg.h and aw_bin_parse.c. No vendor profile
++ * values are embedded here. This intentionally supports a bounded diagnostic,
++ * not continuous playback without a supervising owner and fault monitoring. */
++#include "sweet_aw2032.h"
++#ifdef KERNEL
++#include <sys/systm.h>
++#else
++#include <string.h>
++#endif
++static uint16_t g16(const uint8_t *p){return (uint16_t)p[0]|(uint16_t)p[1]<<8;}
++static uint32_t g32(const uint8_t *p){return g16(p)|(uint32_t)g16(p+2)<<16;}
++static unsigned crc8(const uint8_t *p,size_t n)
++{
++ unsigned c=0;for(size_t i=0;i<n;i++){unsigned v=p[i];for(unsigned j=0;j<8;j++){c=(c^v)&1?((c^0x18)>>1)|0x80:c>>1;v>>=1;}}return c;
++}
++/* Writable profile registers only. Excludes ID/reset, status and efuse/OTP. */
++static int profile_reg(unsigned r)
++{
++ return (r>=3 && r<=15) || r==0x15 || r==0x20 || (r>=0x30 && r<=0x38) ||
++        r==0x50 || (r>=0x52 && r<=0x56) || r==0x59 || r==0x5a || (r>=0x60 && r<=0x6c);
++}
++static int validate_profile(const struct sweet_aw_profile *p)
++{
++ if(!p || !p->records || !p->count || p->count>64)return -1;
++ uint64_t seen[2]={0,0};unsigned mandatory=0;
++ for(size_t i=0;i<p->count;i++){
++  unsigned r=g16(p->records+4*i);
++  uint16_t value=g16(p->records+4*i+2);
++  if(r==5 && (value>>12)*48+((value>>6)&63)>720)return -1;
++  if(!profile_reg(r) || (seen[r/64]&(1ull<<(r%64))))return -1;
++  seen[r/64]|=1ull<<(r%64);
++  if(r>=3 && r<=7)mandatory|=1u<<(r-3);
++ }
++ return mandatory==31?0:-1;
++}
++int sweet_aw_profile_select(const uint8_t *b,size_t n,unsigned channel,struct sweet_aw_profile *out)
++{
++ if(out)memset(out,0,sizeof(*out));
++ if(!b || !out || channel>1 || n<80 || n>65536 || g32(b)!=0x0a15f908 || g32(b+64)!=1)return -1;
++ uint32_t table=g32(b+60),count=g32(b+56),length=g32(b+52);
++ if(table!=80 || !count || count>16 || length!=count*64 || length>n-table)return -1;
++ struct sweet_aw_profile chosen={0,0};
++ for(uint32_t i=0;i<count;i++){
++  const uint8_t *e=b+table+64*i;size_t bytes=g32(e+32),at=g32(e+36);
++  if(at<table+length || at>n || bytes>n-at || crc8(b+at,bytes)!=g32(e+40))return -1;
++  for(uint32_t j=0;j<i;j++){
++   const uint8_t *a=b+table+64*j;size_t other=g32(a+36),size=g32(a+32);
++   if(at<other+size && other<at+bytes)return -1;
++  }
++  if(g32(e)!=2 || g16(e+20)!=channel || g16(e+26)!=0)continue;
++  if(chosen.records || g32(e+28)!=4 || bytes<64)return -1;
++  const uint8_t *d=b+at;uint32_t sum=0;for(size_t k=4;k<bytes;k++)sum+=d[k];
++  if(sum!=g32(d) || g32(d+4)!=0x01000000 || g32(d+8)!=0 || g32(d+12)!=1 ||
++     g32(d+16)!=bytes-60 || g32(d+32)!=2 || g32(d+36)!=2)return -1;
++  uint32_t regs=g32(d+60);if(!regs || regs>64 || bytes!=64+regs*4)return -1;
++  chosen.records=d+64;chosen.count=regs;if(validate_profile(&chosen))return -1;
++ }
++ if(!chosen.records)return -1;
++ *out=chosen;return 0;
++}
++static unsigned vol_decode(uint16_t v){unsigned a=v>>6;return (a>>6)*48+(a&63);}
++static uint16_t vol_encode(unsigned v){return (uint16_t)((((v/48)<<6)|(v%48))<<6);}
++static int update(struct sweet_aw2032 *a,uint8_t r,uint16_t mask,uint16_t bits)
++{
++ uint16_t v;if(a->io.read(a->io.ctx,r,&v))return -1;
++ return a->io.write(a->io.ctx,r,(v&~mask)|(bits&mask))?-1:0;
++}
++static int volume(struct sweet_aw2032 *a,unsigned v){return update(a,5,0xffc0,vol_encode(v));}
++static void sleep_ms(struct sweet_aw2032 *a,unsigned n){a->io.sleep_ms(a->io.ctx,n);}
++void sweet_aw2032_stop(struct sweet_aw2032 *a)
++{
++ if(!a || !a->io.reset)return;
++ /* Best effort over I2C, then hardware reset even if the bus has failed. */
++ if(a->verified && a->io.read && a->io.write && a->io.sleep_ms){
++  (void)volume(a,720);(void)update(a,5,0x10,0x10);(void)update(a,7,1,0);
++  (void)update(a,4,2,2);sleep_ms(a,1);(void)update(a,4,1,1);
++ }
++ (void)a->io.reset(a->io.ctx,1);a->active=a->prepared=a->verified=0;
++}
++int sweet_aw2032_prepare(struct sweet_aw2032 *a,const struct sweet_aw_io *io,const struct sweet_aw_profile *p)
++{
++ if(!a || !io || !io->read || !io->write || !io->reset || !io->sleep_ms || validate_profile(p))return -1;
++ memset(a,0,sizeof(*a));a->io=*io;uint16_t id,iv,vv;
++ if(io->reset(io->ctx,1))goto reset_only;
++ sleep_ms(a,2);
++ if(io->reset(io->ctx,0))goto reset_only;
++ sleep_ms(a,20);
++ if(io->read(io->ctx,0,&id) || id!=0x2032)goto reset_only;
++ a->verified=1;
++ if(update(a,4,3,3) || update(a,5,0x10,0x10) || volume(a,720))goto fail;
++ for(size_t i=0;i<p->count;i++){
++  unsigned r=g16(p->records+4*i);uint16_t v=g16(p->records+4*i+2);
++  if(r==0x56)continue; /* device-specific voltage calibration, never profile replay */
++  if(r==3)v=0xefbf; /* stock default mask; owner polls SYSST instead of enabling IRQs */
++  if(r==4)v|=3; /* keep both power stages off during profile loading */
++  if(r==5){a->profile_volume=(uint16_t)vol_decode(v);v=(v&0x3f)|0x10|vol_encode(720);}
++  if(r==6)v=(v&~0xffu)|8u; /* 48kHz,16-bit,32 BCLK/frame; keep RX/channel selection */
++  if(r==7)v&=~1u; /* feedback off until startup */
++  if(r==0x66)v|=0x4000; /* stock CCO mux bypass for 48kHz */
++  if(io->write(io->ctx,(uint8_t)r,v))goto fail;
++ }
++ if(io->read(io->ctx,0x7a,&iv) || io->read(io->ctx,0x78,&vv))goto fail;
++ int ical=iv&1023,vcal=vv&1023;if(ical&512)ical-=1024;if(vcal&512)vcal-=1024;
++ int numerator=1000+ical,denominator=1000+vcal;
++ if(numerator<=0 || denominator<=0)goto fail;
++ uint32_t calibrated=(uint32_t)(8192u*(uint32_t)numerator/(uint32_t)denominator);
++ if(calibrated>65535 || io->write(io->ctx,0x56,(uint16_t)calibrated))goto fail;
++ a->prepared=1;return 0;
++fail:sweet_aw2032_stop(a);return -1;
++reset_only:(void)io->reset(io->ctx,1);return -1;
++}
++static int status_ok(struct sweet_aw2032 *a)
++{
++ uint16_t s;if(a->io.read(a->io.ctx,1,&s))return -1;a->last_status=s;
++ /* Clock stable + PLL lock, without over-voltage/current/temp, under-voltage or missing clock. */
++ if(s&0x482a)return -2; /* 0224: stock faults UVLS|BSTOCS|NOCLKS|OCDS|OTHS; OVPS/OVP2S = self-limiting */
++ return (s&0x11)==0x11;
++}
++int sweet_aw2032_start(struct sweet_aw2032 *a,unsigned attenuation)
++{
++ if(!a || !a->prepared || a->active)return -1;
++ /* 0224: floor is the stock Music profile level (never louder than vendor). */
++ if(attenuation<a->profile_volume)attenuation=a->profile_volume;
++ if(attenuation>720)attenuation=720;
++ if(update(a,7,1,1) || update(a,4,1,0))goto fail;
++ sleep_ms(a,2);
++ if(update(a,4,2,0))goto fail;
++ sleep_ms(a,1);
++ unsigned i;for(i=0;i<10;i++){int st=status_ok(a);if(st<0)goto fail;if(st==1)break;sleep_ms(a,2);}if(i==10)goto fail;
++ uint16_t discard;if(a->io.read(a->io.ctx,2,&discard) || a->io.read(a->io.ctx,2,&discard))goto fail;
++ if(update(a,5,0x10,0))goto fail;
++ for(unsigned v=720;v>attenuation;){v=v-attenuation>48?v-48:attenuation;if(volume(a,v))goto fail;
++ sleep_ms(a,1);}
++ a->active=1;return 0;
++fail:sweet_aw2032_stop(a);return -1;
++}
++int sweet_aw2032_poll(struct sweet_aw2032 *a)
++{
++ if(!a || !a->active)return -1;
++ if(status_ok(a)==1)return 0;
++ sweet_aw2032_stop(a);return -1;
++}
+diff --git a/bsd/dev/sweet_aw2032.h b/bsd/dev/sweet_aw2032.h
+new file mode 100644
+index 0000000..d27e35b
+--- /dev/null
++++ b/bsd/dev/sweet_aw2032.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef SWEET_AW2032_H
++#define SWEET_AW2032_H
++#ifdef KERNEL
++#include <sys/types.h>
++#else
++#include <stddef.h>
++#include <stdint.h>
++#endif
++/* ACF is supplied privately from the device's vendor partition, never embedded.
++ * Only per-device Music register profiles are supported; no DSP/OTP programming. */
++struct sweet_aw_profile {const uint8_t *records;size_t count;};
++int sweet_aw_profile_select(const uint8_t *acf,size_t bytes,unsigned channel,struct sweet_aw_profile *out);
++struct sweet_aw_io {
++ void *ctx;
++ int (*read)(void *,uint8_t,uint16_t *);
++ int (*write)(void *,uint8_t,uint16_t);
++ int (*reset)(void *,int asserted);
++ void (*sleep_ms)(void *,unsigned);
++};
++struct sweet_aw2032 {
++ struct sweet_aw_io io;
++ unsigned prepared,active,verified;
++ uint16_t profile_volume,last_status;
++};
++/* Hardware reset, chip-ID check, profile under mute/powerdown, per-chip efuse
++ * calibration, 48kHz/16bit format. Any error asserts the hardware reset. */
++int sweet_aw2032_prepare(struct sweet_aw2032 *,const struct sweet_aw_io *,const struct sweet_aw_profile *);
++/* Never louder than the vendor profile volume (0224 dropped the 24dB bring-up floor). Caller must first have
++ * confirmed PCM completions, then poll faults and stop within a bounded trial. */
++int sweet_aw2032_start(struct sweet_aw2032 *,unsigned attenuation_eighth_db);
++int sweet_aw2032_poll(struct sweet_aw2032 *);
++void sweet_aw2032_stop(struct sweet_aw2032 *);
++#endif
+diff --git a/bsd/dev/sweet_haptic.c b/bsd/dev/sweet_haptic.c
+new file mode 100644
+index 0000000..3371488
+--- /dev/null
++++ b/bsd/dev/sweet_haptic.c
+@@ -0,0 +1,805 @@
++/*
++ * Sweet (Redmi Note 10 Pro) haptics: the Awinic AW8624 LRA driver on QUP1 SE3 (global SE9,
++ * i2c@0xa8c000, address 0x5a, SDA/SCL GPIO 46/47 = qup13), reset TLMM GPIO 4 (low = reset),
++ * interrupt PM6150L GPIO 10 (not used: polled). Board values from the phone's DT
++ * (aw8624_haptic@5A): f0_pre 208.0 Hz, f0_coeff 260, cont drive 0x6a / overdrive 0x9b, cont_td
++ * 0xf06c, zero-cross 0x8f8, brake count 3, tset 0x11, sw brake 0x2c, bemf 00 08 03 f8.
++ * Register sequences from Xiaomi's sm6150 aw8624.c (continuous mode: the chip drives the motor at
++ * its resonance until GO is cleared). The GENI I2C core is the touch driver's (bsd/dev/sweet_touch.c).
++ *
++ *   sweethaptic=1  bus up, reset released, chip ID and status read; nothing written to the chip
++ *   sweethaptic=2  ... Android's init values, then three 80 ms buzzes about 45 s after boot
++ *   sweethaptic=3  ... and then the motor for iOS: /dev/sweet-haptic takes the mono 16-bit samples
++ *                  of the HAL plug-in's "Actuator" (userspace/audio, from HackiOS); the motor runs
++ *                  in continuous mode while they are not silence, at least 30 ms, at most 1 s, then
++ *                  rests as long (the model is HackiOS redwood_haptic.c haptic=5).
++ *
++ * Every write is read back; a NACK, an I2C error, a mismatch or a fault bit stops the driver and
++ * puts the chip back into reset.
++ *
++ * 0198: the motor worked (the three test buzzes are felt) but iOS never played on the Actuator (0195:
++ * "serving /dev/sweet-haptic (0 frames written so far)"): VirtualAudio was disabled (0196 enables it,
++ * sweetvaudio=1). Here: the continuous-mode configuration is written once (aw_cont_prepare) and each
++ * buzz only switches mode, clears SYSINT, sets the drive level and GO (about 5 I2C writes instead of
++ * 25: the tap starts ~20 ms sooner); who opens the device and what it writes is logged
++ * ("SWEET HAPTIC: open by ...", "first sound ...", a stats line every 60 s while frames arrive).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <mach/mach_time.h>
++#include <sys/proc.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++void sweet_haptic_init(void);
++
++#define HAP_SE_PA        0x00a8c000u   /* QUP1 SE3 = global SE9 */
++#define HAP_GCC_PA       0x00100000u
++#define HAP_NORTH_PA     0x03900000u   /* TLMM NORTH tile: GPIO 4, 46, 47 */
++#define HAP_GCC_VOTE     0x5200cu
++#define HAP_RCG          0x183a8u      /* gcc_qupv3_wrap1_s3_clk_src */
++#define HAP_CBCR         0x183a4u      /* gcc_qupv3_wrap1_s3_clk, vote bit 25 */
++#define HAP_GPIO_CFG(n)  ((uint32_t)(n) * 0x1000u)
++#define HAP_GPIO_IO(n)   (HAP_GPIO_CFG(n) + 4u)
++#define HAP_ADDR         0x5au
++#define HAP_RESET_GPIO   4u
++
++#define SE_STATUS       0x040u
++#define SE_MCLK         0x048u
++#define SE_FW           0x068u
++#define SE_CLK_SEL      0x07cu
++#define SE_DMA          0x258u
++#define SE_TX_LEN       0x26cu
++#define SE_RX_LEN       0x270u
++#define SE_SCL          0x278u
++#define SE_CMD          0x600u
++#define SE_CTRL         0x604u
++#define SE_IRQ          0x610u
++#define SE_IRQ_EN       0x614u
++#define SE_IRQ_CLR      0x618u
++#define SE_TX           0x700u
++#define SE_RX           0x780u
++#define SE_TX_COUNT     0x800u
++#define SE_RX_COUNT     0x804u
++#define SE_HW_TX        0xe24u
++#define SE_HW_RX        0xe28u
++#define SE_TX_WM        0x80cu
++#define SE_RX_WM_IRQ    (1u << 26)
++#define SE_RX_LAST      (1u << 27)
++#define SE_TX_WM_IRQ    (1u << 30)
++#define SE_DONE         (1u << 0)
++#define SE_NACK         (1u << 10)
++#define SE_ERRORS       (0x3eu | (1u << 9) | (1u << 10) | (1u << 12) | \
++                         (1u << 13) | (3u << 24) | (3u << 28))
++#define SE_EVENTS       (SE_DONE | SE_ERRORS | SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ)
++/* geni_se_config_packing(8, 4, true, true, true): start bits 7/15/23/31,
++ * MSB-to-LSB, length 8, STOP only on vector 3. FIFO bytes remain LSB first. */
++#define SE_PACK0        0x0007f8feu
++#define SE_PACK1        0x000ffefeu
++
++
++static struct {
++	vm_offset_t se, gcc, gpio;
++	bool started, dead, probing;
++	uint32_t irq_status, irq_last;
++	unsigned sent, got;
++	int stage;
++} hs;
++static int hap_sleep_chan;
++
++static uint32_t
++hap_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++hap_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++hap_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&hap_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++hap_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(hap_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++hap_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	uint32_t off = HAP_GPIO_CFG(pin);
++	uint32_t cfg = hap_rd(hs.gpio, off);
++	if (out) {
++		/* Set the desired latch before enabling output (reset is active low). */
++		hap_wr(hs.gpio, HAP_GPIO_IO(pin),
++		    (hap_rd(hs.gpio, HAP_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	hap_wr(hs.gpio, off, cfg);
++}
++
++/* Called only for a transfer started by this driver, including a stretched TX. */
++static void
++hap_abort(void)
++{
++	hap_wr(hs.se, SE_CTRL, 2); /* abort M command, release held bus */
++	bool done = false;
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (hap_rd(hs.se, SE_IRQ) & (1u << 5)) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (!done || !hap_wait_clear(hs.se, SE_STATUS, 1u)) {
++		hs.dead = true;
++		printf("SWEET HAPTIC: abort failed status=%#x irq=%#x; stopping\n",
++		    hap_rd(hs.se, SE_STATUS), hap_rd(hs.se, SE_IRQ));
++	}
++	/* Bound drain even if the hardware reports an impossible FIFO count. */
++	for (unsigned i = 0; i < 64 && (hap_rd(hs.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)hap_rd(hs.se, SE_RX);
++	}
++	hap_wr(hs.se, SE_IRQ_CLR, 0xffffffffu);
++	if (hap_rd(hs.se, SE_TX_COUNT) & 0xfffffffu) {
++		hs.dead = true;
++		printf("SWEET HAPTIC: TX FIFO not empty after abort; stopping\n");
++	}
++}
++
++/* Keep all observed bits for diagnostics, even if a watermark was cleared. */
++static uint32_t
++hap_irq(void)
++{
++	hs.irq_last = hap_rd(hs.se, SE_IRQ);
++	hs.irq_status |= hs.irq_last;
++	return hs.irq_last;
++}
++
++/* One Linux-style FIFO message. TX is at most 3 bytes; RX at most 90. */
++static int
++hap_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
++    unsigned nr, bool stretch)
++{
++	if (hs.dead || nt > 3 || nr > 90 || (nt && nr) || (!nt && !nr)) {
++		return EIO;
++	}
++	if (!hap_wait_clear(hs.se, SE_STATUS, 1u)) {
++		hs.dead = true; /* no other SE9 owner is supported */
++		return EBUSY;
++	}
++	hap_wr(hs.se, SE_IRQ_CLR, 0xffffffffu);
++	hap_wr(hs.se, SE_TX_WM, nt ? 1u : 0u);
++	hap_wr(hs.se, nr ? SE_RX_LEN : SE_TX_LEN, nr ? nr : nt);
++	hap_wr(hs.se, SE_CMD, ((nr ? 2u : 1u) << 27) |
++	    ((uint32_t)addr << 9) | (stretch ? 4u : 0u));
++	int err = ETIMEDOUT;
++	for (unsigned i = 0; i < 20000; ++i) {
++		uint32_t irq = hap_irq();
++		if (irq & SE_ERRORS) {
++			err = (irq & SE_NACK) ? ENXIO : EIO;
++			/* A completed NACK is normal during address probing. Aborting an
++			 * idle sequencer may never produce ABORT_DONE. Wait for completion
++			 * and leave a clean idle engine available for the other IC. */
++			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
++				delay(1);
++				irq = hap_irq();
++			}
++			if ((irq & SE_DONE) && !(hap_rd(hs.se, SE_STATUS) & 1u) &&
++			    !(hap_rd(hs.se, SE_TX_COUNT) & 0xfffffffu) &&
++			    !(hap_rd(hs.se, SE_RX_COUNT) & 0x1ffffffu)) {
++				hap_wr(hs.se, SE_IRQ_CLR, irq);
++				return err;
++			}
++			break;
++		}
++		if (nt && !hs.sent && (irq & SE_TX_WM_IRQ)) {
++			uint32_t word = 0;
++			for (unsigned j = 0; j < nt; ++j) {
++				word |= (uint32_t)tx[j] << (8u * j);
++			}
++			hap_wr(hs.se, SE_TX, word);
++			hs.sent = nt;
++			hap_wr(hs.se, SE_TX_WM, 0);
++		}
++		uint32_t count = hap_rd(hs.se, SE_RX_COUNT) & 0x1ffffffu;
++		if (count > 64 || count > (nr - hs.got + 3u) / 4u) {
++			err = EIO;
++			break;
++		}
++		while (count--) {
++			uint32_t word = hap_rd(hs.se, SE_RX);
++			for (unsigned j = 0; j < 4 && hs.got < nr; ++j) {
++				rx[hs.got++] = (uint8_t)(word >> (8u * j));
++			}
++		}
++		/* DONE is checked after draining RX, so final short words aren't lost. */
++		if (irq & SE_DONE) {
++			/* Re-sample after the final drain; a late error must beat DONE. */
++			irq = hap_irq();
++			if (irq & SE_ERRORS) {
++				continue;
++			}
++			hap_wr(hs.se, SE_IRQ_CLR, irq);
++			if (hs.got == nr && hs.sent == nt) {
++				return 0;
++			}
++			err = EIO;
++			break;
++		}
++		/* Preserve DONE/errors if they arrive during this iteration. */
++		hap_wr(hs.se, SE_IRQ_CLR, irq & (SE_RX_WM_IRQ | SE_RX_LAST | SE_TX_WM_IRQ));
++		delay(1);
++	}
++	hap_abort();
++	return err;
++}
++
++static int
++hap_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
++    unsigned nr, bool stretch)
++{
++	hs.irq_status = hs.irq_last = 0;
++	hs.sent = hs.got = 0;
++	int err = hap_msg_run(addr, tx, nt, rx, nr, stretch);
++	if (hs.probing) {
++		printf("SWEET HAPTIC: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
++		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
++		    err, hs.irq_last, hs.irq_status, hs.sent, hs.got,
++		    hap_rd(hs.se, SE_STATUS));
++	}
++	return err;
++}
++
++static int
++hap_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
++{
++	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
++	int err = hap_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
++	    NULL, 0, true);
++	if (err) {
++		return err;
++	}
++	/* STOP_STRETCH on the pointer write retains the bus for a repeated START. */
++	return hap_msg(addr, NULL, 0, buf, len, false);
++}
++
++static bool
++hap_clocks(void)
++{
++	/* wrapper1 core/core2x/m_ahb/s_ahb (bits 18-21) and wrap1 s3 (bit 25), as the touch driver votes s1 */
++	uint32_t mask = (0x0fu << 18) | (1u << 25);
++	hap_wr(hs.gcc, HAP_GCC_VOTE, hap_rd(hs.gcc, HAP_GCC_VOTE) | mask);
++	uint32_t dfs = hap_rd(hs.gcc, HAP_RCG + 0x14u);
++	uint32_t cfg = hap_rd(hs.gcc, HAP_RCG + 4u);
++	printf("SWEET HAPTIC: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
++	    hap_rd(hs.gcc, HAP_GCC_VOTE), hap_rd(hs.gcc, HAP_RCG), cfg, dfs);
++	if (dfs & 1u) {
++		cfg = hap_rd(hs.gcc, HAP_RCG + 0x1cu);
++		if ((cfg & 0x371fu) != 1u) {
++			printf("SWEET HAPTIC: DFS level0=%#x is not XO/1; stop\n", cfg);
++			return false;
++		}
++	} else {
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;   /* XO, divider 1: 19.2 MHz */
++		hap_wr(hs.gcc, HAP_RCG + 4u, cfg);
++		hap_wr(hs.gcc, HAP_RCG, hap_rd(hs.gcc, HAP_RCG) | 1u);
++		if (!hap_wait_clear(hs.gcc, HAP_RCG, 1u)) {
++			printf("SWEET HAPTIC: RCG update timeout\n");
++			return false;
++		}
++	}
++	const uint32_t branches[] = {0x18004, 0x18008, 0x1800c, 0x18010, HAP_CBCR};
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		if (!hap_wait_clear(hs.gcc, branches[i], 1u << 31)) {
++			printf("SWEET HAPTIC: GCC branch %#x halted (%#x)\n", branches[i], hap_rd(hs.gcc, branches[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++hap_se_init(void)
++{
++	uint32_t fw = hap_rd(hs.se, SE_FW);
++	uint32_t tx = hap_rd(hs.se, SE_HW_TX), rx = hap_rd(hs.se, SE_HW_RX);
++	printf("SWEET HAPTIC: se9 fw=%#x proto=%u status=%#x tx=%#x rx=%#x\n",
++	    fw, (fw >> 8) & 0xffu, hap_rd(hs.se, SE_STATUS), tx, rx);
++	if (((fw >> 8) & 0xffu) != 3u || (hap_rd(hs.se, 0x64) & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
++	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
++		printf("SWEET HAPTIC: SE9 has no ABL-loaded I2C firmware / 32-bit FIFOs; stop\n");
++		return false;
++	}
++	if (hap_rd(hs.se, SE_STATUS) & 0x1001u) {
++		printf("SWEET HAPTIC: SE9 already busy; stop\n");
++		return false;
++	}
++	hap_wr(hs.se, 0xe18, 0);
++	hap_wr(hs.se, 0xe1c, 0);
++	hap_wr(hs.se, 0x644, 0);
++	hap_wr(hs.se, SE_IRQ_CLR, 0xffffffffu);
++	hap_wr(hs.se, 0x648, 0xffffffffu);
++	hap_wr(hs.se, SE_DMA, 0);
++	hap_wr(hs.se, 0x28, hap_rd(hs.se, 0x28) | 0x7fu);
++	hap_wr(hs.se, 0xe30, hap_rd(hs.se, 0xe30) | 0x0fu);
++	hap_wr(hs.se, 0x24, 0x7f);
++	hap_wr(hs.se, 0x20, 1);
++	hap_wr(hs.se, SE_CLK_SEL, 0);
++	hap_wr(hs.se, SE_MCLK, (7u << 4) | 1u);
++	hap_wr(hs.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
++	hap_wr(hs.se, 0x254, 0);
++	hap_wr(hs.se, 0x260, SE_PACK0);
++	hap_wr(hs.se, 0x264, SE_PACK1);
++	hap_wr(hs.se, 0x284, SE_PACK0);
++	hap_wr(hs.se, 0x288, SE_PACK1);
++	hap_wr(hs.se, SE_TX_WM, 0);
++	hap_wr(hs.se, 0x810, 0);
++	hap_wr(hs.se, 0x814, ((rx >> 16) & 0x3fu) - 1u);
++	hap_wr(hs.se, SE_IRQ_EN, SE_EVENTS);
++	if (hap_rd(hs.se, 0x260) != SE_PACK0 || hap_rd(hs.se, 0x264) != SE_PACK1 ||
++	    (hap_rd(hs.se, SE_TX_COUNT) & 0xfffffffu) || (hap_rd(hs.se, SE_RX_COUNT) & 0x1ffffffu)) {
++		printf("SWEET HAPTIC: SE9 setup readback mismatch / inherited FIFO data; stop\n");
++		return false;
++	}
++	return true;
++}
++
++/* ---------------------------------------------------------------- AW8624 */
++
++static int
++aw_rd(uint8_t reg, uint8_t *val)
++{
++	return hap_read(HAP_ADDR, reg, false, val, 1);
++}
++
++static int
++aw_wr_raw(uint8_t reg, uint8_t val)
++{
++	uint8_t tx[2] = {reg, val};
++	return hap_msg(HAP_ADDR, tx, 2, NULL, 0, false);
++}
++
++/* a write that must read back (registers that hold their value) */
++static bool
++aw_wr(uint8_t reg, uint8_t val)
++{
++	uint8_t rb = 0;
++	if (hs.dead || aw_wr_raw(reg, val) || aw_rd(reg, &rb)) {
++		printf("SWEET HAPTIC: write %#04x <- %#04x failed\n", reg, val);
++		hs.dead = true;
++		return false;
++	}
++	if (rb != val) {
++		printf("SWEET HAPTIC: write %#04x <- %#04x read back %#04x\n", reg, val, rb);
++		hs.dead = true;
++		return false;
++	}
++	return true;
++}
++
++/* the vendor driver's write_bits: keep = mask, then OR the field */
++static bool
++aw_bits(uint8_t reg, uint8_t keep, uint8_t field)
++{
++	uint8_t v = 0;
++	if (hs.dead || aw_rd(reg, &v)) {
++		hs.dead = true;
++		return false;
++	}
++	return aw_wr(reg, (uint8_t)((v & keep) | field));
++}
++
++static void
++hap_reset(bool run)
++{
++	/* GPIO 4 as output, function gpio, no pull, 2 mA; low holds the chip in reset */
++	hap_gpio(HAP_RESET_GPIO, 0, 0, 0, true, run);
++}
++
++static bool
++aw_status(const char *when)
++{
++	uint8_t sysst = 0, sysint = 0, glb = 0;
++	if (aw_rd(0x01, &sysst) || aw_rd(0x02, &sysint) || aw_rd(0x47, &glb)) {
++		hs.dead = true;
++		return false;
++	}
++	printf("SWEET HAPTIC: %s: SYSST %#04x SYSINT %#04x GLB_STATE %#04x\n", when, sysst, sysint, glb);
++	/*
++	 * SYSINT (clear on read): OV bit 6, UVLO bit 5, FIFO bits 4/3, OCD bit 2, OT bit 1, done bit 0
++	 * (aw8624_reg.h). 0151 hardware read SYSST/SYSINT 0x30 after reset: UVLO is latched at power-up
++	 * and reads live in standby, where the vendor driver masks it and only logs it. Stop on
++	 * over-voltage, over-current and over-temperature.
++	 */
++	if (sysint & 0x46u) {
++		printf("SWEET HAPTIC: fault bits %#04x: stop, chip back into reset\n", sysint & 0x46u);
++		hs.dead = true;
++		return false;
++	}
++	return true;
++}
++
++static bool
++aw_init(void)
++{
++	/* aw8624_haptic_init() without the f0 calibration (the DT's f0_pre is used) */
++	return aw_bits(0x03, (uint8_t)~(1u << 5), (1u << 5)) &&        /* SYSINTM: UVLO off (standby) */
++	    aw_bits(0x04, (uint8_t)~(1u << 0), (1u << 0)) &&           /* SYSCTRL: standby */
++	    aw_bits(0x20, (uint8_t)~(1u << 5), 0) &&                   /* DBGCTRL: trig enable */
++	    aw_bits(0x2e, (uint8_t)~(3u << 5), (2u << 5)) &&           /* PWMDBG: 24 kHz */
++	    aw_bits(0x5f, (uint8_t)~(1u << 5), (1u << 5)) &&           /* DETCTRL: protect, no action */
++	    aw_bits(0x2d, (uint8_t)~(1u << 7), 0) &&                   /* PWMPRC: off */
++	    aw_bits(0x3e, (uint8_t)~(1u << 7), 0) &&                   /* PRLVL: off */
++	    aw_bits(0x66, (uint8_t)~(1u << 6), (1u << 6)) &&           /* ADCTEST: vbat HW compensation */
++	    aw_bits(0x5d, (uint8_t)~(1u << 7), (1u << 7)) &&           /* R_SPARE */
++	    aw_wr(0x39, 0x2c) &&                                       /* SW_BRAKE (DT vib_sw_brake) */
++	    aw_wr(0x4f, 0x00) &&                                       /* THRS_BRA_END */
++	    aw_bits(0x31, (uint8_t)~(0xfu << 4), 0) &&                 /* WAVECTRL */
++	    aw_wr(0x72, 0x08) && aw_wr(0x73, 0xf8) &&                  /* zero cross 0x8f8 */
++	    aw_wr(0x4d, 0x11) &&                                       /* TSET */
++	    aw_wr(0x74, 0x00) && aw_wr(0x75, 0x08) && aw_wr(0x76, 0x03) && aw_wr(0x77, 0xf8);  /* BEMF thresholds */
++}
++
++/* 0198: the static part of aw8624_haptic_cont(), written once after init (the chip keeps it in standby) */
++static bool hap_prepared;
++
++static bool
++aw_cont_prepare(void)
++{
++	const unsigned f0_reg = 1000000000u / (2080u * 260u);   /* f0_pre 208.0 Hz, f0_coeff 260 */
++	hap_prepared = aw_wr(0x49, (uint8_t)(f0_reg >> 8)) && aw_wr(0x4a, (uint8_t)f0_reg) &&
++	    aw_bits(0x2b, (uint8_t)~(1u << 6), (3u << 6)) &&           /* DATCTRL: 1000 Hz LPF (vendor masks) */
++	    aw_bits(0x2b, (uint8_t)~(1u << 5), (1u << 5)) &&
++	    aw_wr(0x48, (uint8_t)((1u << 7) | (1u << 3) | (1u << 0))) &&   /* CONT_CTRL: ZC detect, closed loop, auto brake */
++	    aw_wr(0x4b, 0xf0) && aw_wr(0x4c, 0x6c) &&                  /* TD 0xf06c */
++	    aw_wr(0x4d, 0x11) &&
++	    aw_wr(0x72, 0x08) && aw_wr(0x73, 0xf8) &&
++	    aw_bits(0x78, (uint8_t)~0xfu, 3) &&                        /* BEMF_NUM: 3 brake periods */
++	    aw_wr(0x7a, 0x23) &&                                       /* TIME_NZC */
++	    aw_wr(0x7c, 0x9b);                                         /* overdrive level */
++	printf("SWEET HAPTIC: continuous mode prepared: %s\n", hap_prepared ? "ok" : "FAILED");
++	return hap_prepared;
++}
++
++/* 0198: per buzz only the dynamic part (mode, active, SYSINT clear, drive, GO) */
++static bool
++aw_cont_go(uint8_t drive)
++{
++	uint8_t clr = 0;
++	return aw_bits(0x04, (uint8_t)~((3u << 2) | 1u), (2u << 2)) &&   /* SYSCTRL: CONT, active */
++	    aw_rd(0x02, &clr) == 0 &&                                  /* clear SYSINT (aw8624_haptic_active) */
++	    aw_bits(0x03, (uint8_t)~(1u << 5), 0) &&                   /* UVLO interrupt on */
++	    aw_wr_raw(0x7b, drive) == 0 &&                             /* drive level (DT 0x6a) */
++	    aw_wr_raw(0x05, 0x01) == 0;                                /* GO */
++}
++
++/* aw8624_haptic_cont(): continuous drive at the preset f0 until GO is cleared */
++static bool
++aw_cont_start(uint8_t drive)
++{
++	if (hap_prepared) {
++		return aw_cont_go(drive);
++	}
++	const unsigned f0_reg = 1000000000u / (2080u * 260u);   /* f0_pre 208.0 Hz, f0_coeff 260 */
++	uint8_t clr = 0;
++	return aw_bits(0x04, (uint8_t)~(3u << 2), (2u << 2)) &&       /* SYSCTRL: play mode CONT */
++	    aw_bits(0x04, (uint8_t)~(1u << 0), 0) &&                   /* active */
++	    aw_rd(0x02, &clr) == 0 &&                                  /* clear SYSINT (aw8624_haptic_active) */
++	    aw_bits(0x03, (uint8_t)~(1u << 5), 0) &&                   /* UVLO interrupt on */
++	    aw_wr(0x49, (uint8_t)(f0_reg >> 8)) && aw_wr(0x4a, (uint8_t)f0_reg) &&
++	    aw_bits(0x2b, (uint8_t)~(1u << 6), (3u << 6)) &&           /* DATCTRL: 1000 Hz LPF (vendor masks) */
++	    aw_bits(0x2b, (uint8_t)~(1u << 5), (1u << 5)) &&
++	    aw_wr(0x48, (uint8_t)((1u << 7) | (1u << 3) | (1u << 0))) &&   /* CONT_CTRL: ZC detect, closed loop, auto brake */
++	    aw_wr(0x4b, 0xf0) && aw_wr(0x4c, 0x6c) &&                  /* TD 0xf06c */
++	    aw_wr(0x4d, 0x11) &&
++	    aw_wr(0x72, 0x08) && aw_wr(0x73, 0xf8) &&
++	    aw_bits(0x78, (uint8_t)~0xfu, 3) &&                        /* BEMF_NUM: 3 brake periods */
++	    aw_wr(0x7a, 0x23) &&                                       /* TIME_NZC */
++	    aw_wr(0x7b, drive) && aw_wr(0x7c, 0x9b) &&                 /* drive level (DT 0x6a) / overdrive */
++	    aw_wr_raw(0x05, 0x01) == 0;                                /* GO */
++}
++
++static void
++aw_cont_stop(void)
++{
++	(void)aw_wr_raw(0x05, 0x00);                                   /* GO off */
++	for (unsigned i = 0; i < 50; i++) {
++		uint8_t glb = 0;
++		if (aw_rd(0x47, &glb) || (glb & 0x0fu) == 0) {
++			break;
++		}
++		hap_wait(2);
++	}
++	(void)aw_bits(0x03, (uint8_t)~(1u << 5), (1u << 5));
++	(void)aw_bits(0x04, (uint8_t)~(1u << 0), (1u << 0));           /* standby */
++}
++
++/* ---- sweethaptic=3: the motor for iOS ---- */
++
++#define HAP_ACTIVE_US    30000u   /* a write that was not silence counts for this long */
++#define HAP_SILENT_BELOW 256u     /* of 32768 */
++#define HAP_MIN_US       hap_min_us /* shortest buzz: a tap (0198: 40 ms, boot-arg sweethapmin=MS, 10..200) */
++static uint64_t hap_min_us = 40000u;
++#define HAP_MAX_US       1000000u /* longest buzz; then it rests as long */
++#define HAP_DRIVE        0x6au    /* the DT's cont_drv_lvl: never exceeded */
++
++static volatile uint64_t hap_heard_us, hap_quiet_us;
++static volatile uint32_t hap_peak;
++static uint64_t hap_frames;
++static uint64_t hap_writes, hap_loud_writes;     /* 0198 */
++static unsigned hap_opens;
++static bool hap_first_loud;
++
++static uint64_t
++hap_now_us(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_USEC;
++}
++
++/* From the audio server's I/O thread: never waits, never touches the chip. */
++static int
++hap_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t samples[256];
++	int error = 0;
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t bytes = uio_resid(uio);
++		uint32_t peak = 0;
++		if (bytes > (user_ssize_t)sizeof(samples)) {
++			bytes = sizeof(samples);
++		}
++		bytes &= ~(user_ssize_t)1;
++		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
++			break;
++		}
++		for (unsigned i = 0; i < bytes / 2; i++) {
++			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
++			peak = v > peak ? v : peak;
++		}
++		hap_frames += (uint64_t)bytes / 2;
++		hap_writes++;
++		if (peak > HAP_SILENT_BELOW) {
++			hap_loud_writes++;
++		}
++		uint64_t now = hap_now_us();
++		if (peak > HAP_SILENT_BELOW) {
++			if (hap_heard_us == 0 || hap_quiet_us > hap_heard_us || now - hap_heard_us >= HAP_ACTIVE_US) {
++				hap_peak = 0;
++			}
++			hap_heard_us = now;
++			if (peak > hap_peak) {
++				hap_peak = peak;
++			}
++		} else {
++			hap_quiet_us = now;
++		}
++	}
++	return error;
++}
++
++static int
++hap_dev_open(__unused dev_t dev, __unused int flags, __unused int type, struct proc *p)
++{
++	if (hap_opens++ < 16) {
++		printf("SWEET HAPTIC: open by %s[%d] flags %#x\n", p ? proc_best_name(p) : "?", p ? proc_pid(p) : -1, flags);
++	}
++	return 0;
++}
++
++static int
++hap_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open       = hap_dev_open,
++	.d_close      = hap_dev_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = hap_dev_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++/* the vendor drive level from a third of full scale up, five eighths of it for the softest */
++static uint8_t
++hap_drive_for(uint32_t peak)
++{
++	const uint32_t full = 32768u / 3u, low = HAP_DRIVE * 5u / 8u;
++	if (peak >= full) {
++		return HAP_DRIVE;
++	}
++	return (uint8_t)(low + (HAP_DRIVE - low) * peak / full);
++}
++
++static void
++hap_serve(void)
++{
++	bool on = false;
++	uint64_t began = 0, rest_until = 0;
++	unsigned buzzes = 0, capped = 0;
++	unsigned min_ms = 0;
++	if (PE_parse_boot_argn("sweethapmin", &min_ms, sizeof(min_ms)) && min_ms >= 10 && min_ms <= 200) {
++		hap_min_us = (uint64_t)min_ms * 1000u;
++	}
++	printf("SWEET HAPTIC: serving /dev/sweet-haptic (%llu frames written so far), taps %llu ms\n", hap_frames,
++	    hap_min_us / 1000u);
++	(void)aw_cont_prepare();     /* 0198: a failed write stops the driver, as every other write */
++	uint64_t stats_at = hap_now_us() + 60000000ull, stats_frames = 0;
++	while (!hs.dead) {
++		uint64_t now = hap_now_us(), heard = hap_heard_us;
++		bool want = heard != 0 && now - heard < HAP_ACTIVE_US && hap_quiet_us <= heard;
++		if (want && !on && now >= rest_until) {
++			uint8_t drive = hap_drive_for(hap_peak);
++			if (!aw_cont_start(drive)) {
++				break;
++			}
++			on = true;
++			began = now;
++			if (++buzzes <= 24) {
++				printf("SWEET HAPTIC: buzz %u: peak %u of 32768, drive %#x\n", buzzes, hap_peak, drive);
++			}
++		} else if (on && (now - began >= HAP_MAX_US || (!want && now - began >= HAP_MIN_US))) {
++			bool cap = now - began >= HAP_MAX_US;
++			aw_cont_stop();
++			on = false;
++			if (cap) {
++				rest_until = now + HAP_MAX_US;
++				if (++capped <= 8) {
++					printf("SWEET HAPTIC: buzz %u capped at %u ms; resting\n", buzzes, HAP_MAX_US / 1000u);
++				}
++			}
++			uint8_t sysint = 0;
++			if (aw_rd(0x02, &sysint) || (sysint & 0x46u)) {
++				printf("SWEET HAPTIC: after buzz %u: SYSINT %#04x: stop, chip back into reset\n", buzzes, sysint);
++				hs.dead = true;
++			}
++		}
++		if (!hap_first_loud && hap_loud_writes) {
++			hap_first_loud = true;
++			printf("SWEET HAPTIC: first sound from iOS after %llu frames (%llu writes), peak %u\n",
++			    hap_frames, hap_writes, hap_peak);
++		}
++		if (now >= stats_at) {
++			if (hap_frames != stats_frames) {
++				printf("SWEET HAPTIC: 60 s: %llu frames total, %llu writes (%llu not silence), %u buzzes, %u capped\n",
++				    hap_frames, hap_writes, hap_loud_writes, buzzes, capped);
++			}
++			stats_frames = hap_frames;
++			stats_at = now + 60000000ull;
++		}
++		hap_wait(on ? 2 : 4);
++	}
++	if (on) {
++		aw_cont_stop();
++	}
++	printf("SWEET HAPTIC: service stopped after %u buzzes (%u capped), %llu frames\n", buzzes, capped, hap_frames);
++}
++
++static void
++hap_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	hap_wait(40000);    /* after the UI is up */
++	hs.gcc = ml_io_map(HAP_GCC_PA, 0x90000);
++	hs.gpio = ml_io_map(HAP_NORTH_PA, 0x30000);
++	hs.se = ml_io_map(HAP_SE_PA, 0x4000);
++	if (!hs.gcc || !hs.gpio || !hs.se || !hap_clocks()) {
++		goto out;
++	}
++	/* I2C pins: function qup13 (mux 1), bias disabled (board pull-ups), 2 mA */
++	hap_gpio(46, 1, 0, 0, false, false);
++	hap_gpio(47, 1, 0, 0, false, false);
++	if (!hap_se_init()) {
++		goto out;
++	}
++	hap_reset(false);
++	hap_wait(5);
++	hap_reset(true);
++	hap_wait(5);
++	uint8_t id = 0;
++	int err = aw_rd(0x00, &id);
++	printf("SWEET HAPTIC: AW8624 chip ID read -> %d, id %#04x (expect 0x24)\n", err, id);
++	if (err || id != 0x24) {
++		goto reset;
++	}
++	(void)aw_status("after reset");
++	if (hs.stage < 2) {
++		goto reset;
++	}
++	(void)aw_wr_raw(0x00, 0xaa);    /* soft reset (aw8624_haptic_softreset) */
++	hap_wait(2);
++	if (!aw_init() || !aw_status("after init")) {
++		goto reset;
++	}
++	for (unsigned n = 0; n < 3 && !hs.dead; n++) {
++		if (!aw_cont_start(0x6a)) {
++			break;
++		}
++		hap_wait(80);
++		aw_cont_stop();
++		if (!aw_status("after buzz")) {
++			break;
++		}
++		hap_wait(300);
++	}
++	printf("SWEET HAPTIC: test buzzes done%s\n", hs.dead ? " (stopped on an error)" : "");
++	if (hs.stage >= 3 && !hs.dead) {
++		hap_serve();
++	}
++reset:
++	hap_reset(false);
++	printf("SWEET HAPTIC: chip back in reset\n");
++out:
++	(void)thread_terminate(current_thread());
++}
++
++void
++sweet_haptic_init(void)
++{
++	int stage = 0;
++	(void)PE_parse_boot_argn("sweethaptic", &stage, sizeof(stage));
++	if (stage <= 0 || hs.started) {
++		return;
++	}
++	hs.started = true;
++	hs.stage = stage;
++	if (stage >= 3) {
++		/* now, before the plug-in first plays: it gives up on a device that is not there */
++		int major = cdevsw_add(-1, &hap_cdevsw);
++		if (major < 0) {
++			printf("SWEET HAPTIC: cdevsw_add failed (%d)\n", major);
++		} else {
++			devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "sweet-haptic");
++			printf("SWEET HAPTIC: /dev/sweet-haptic ready (major %d)\n", major);
++		}
++	}
++	thread_t th;
++	if (kernel_thread_start(hap_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++		printf("SWEET HAPTIC: stage %d armed (40 s)\n", stage);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_pcm_dev.c b/bsd/dev/sweet_pcm_dev.c
+new file mode 100644
+index 0000000..1798711
+--- /dev/null
++++ b/bsd/dev/sweet_pcm_dev.c
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: MIT */
++/* 0215: existing SweetAudio HAL's nonblocking stereo PCM sink. The audio daemon
++ * alone reads it as root; it feeds the ADSP and supervised amp controller.
++ * No DSP address, amplifier write or speaker enable occurs in this driver. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/file.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <kern/locks.h>
++#include <miscfs/devfs/devfs.h>
++#include "sweet_pcm_ring.h"
++struct sweet_audio_volume {uint32_t below,muted;};
++#define SWEET_AUDIO_SET_VOLUME _IOW('r',1,struct sweet_audio_volume)
++static LCK_GRP_DECLARE(pcm_ring_group,"sweet_pcm_ring");
++static LCK_MTX_DECLARE(pcm_ring_lock,&pcm_ring_group);
++static struct sweet_pcm_ring pcm_ring;
++static struct sweet_audio_volume pcm_volume;
++static int pcm_reader;
++static bool pcm_dev_started;
++void sweet_pcm_dev_init(void);
++static int pcm_dev_open(dev_t d __unused,int flags,int t __unused,struct proc *p)
++{
++ /* Separate vnodes: XNU calls d_close only on the last reference.
++  * HAL writers must not keep a dead reader's ownership alive. */
++ if(minor(d)==0)return (flags&FREAD)?ENXIO:0;
++ if(minor(d)!=1 || (flags&FWRITE) || !(flags&FREAD))return ENXIO;
++ if(!p)return EPERM;
++ if(!kauth_cred_issuser(kauth_cred_get()))return EPERM;
++ lck_mtx_lock(&pcm_ring_lock);int e=pcm_reader?EBUSY:0;
++ if(!e){pcm_reader=proc_pid(p);memset(&pcm_ring,0,sizeof pcm_ring);}
++ lck_mtx_unlock(&pcm_ring_lock);return e;
++}
++static int pcm_dev_close(dev_t d __unused,int flags,int t __unused,struct proc *p __unused)
++{
++ if(minor(d)==1 && (flags&FREAD)){lck_mtx_lock(&pcm_ring_lock);pcm_reader=0;memset(&pcm_ring,0,sizeof pcm_ring);lck_mtx_unlock(&pcm_ring_lock);}return 0;
++}
++static int pcm_dev_write(dev_t d __unused,struct uio *uio,int f __unused)
++{
++ if(minor(d)!=0)return ENXIO;
++ if(uio_resid(uio)&3)return EINVAL;
++ uint8_t b[1920];int e=0;
++ while(uio_resid(uio)>0){
++  unsigned n=(unsigned)MIN(uio_resid(uio),(user_ssize_t)sizeof b);
++  e=uiomove((caddr_t)b,(int)n,uio);if(e)break;
++  lck_mtx_lock(&pcm_ring_lock);
++  if(!pcm_volume.muted)sweet_pcm_ring_push(&pcm_ring,b,n/4);
++  lck_mtx_unlock(&pcm_ring_lock);
++ }
++ return e;
++}
++static int pcm_dev_read(dev_t d __unused,struct uio *uio,int f __unused)
++{
++ if(minor(d)!=1)return ENXIO;
++ if(!uio_resid(uio))return 0;
++ if(uio_resid(uio)<4 || (uio_resid(uio)&3))return EINVAL;
++ uint8_t b[1920];unsigned want=(unsigned)MIN(uio_resid(uio),(user_ssize_t)sizeof b)/4;
++ lck_mtx_lock(&pcm_ring_lock);
++ if(pcm_reader!=proc_pid(current_proc())){lck_mtx_unlock(&pcm_ring_lock);return EPERM;}
++ unsigned n=sweet_pcm_ring_pull(&pcm_ring,b,want);
++ lck_mtx_unlock(&pcm_ring_lock);
++ if(!n)return EWOULDBLOCK;
++ return uiomove((caddr_t)b,(int)(n*4),uio);
++}
++static int pcm_dev_ioctl(dev_t d __unused,u_long cmd,caddr_t data,int f __unused,struct proc *p __unused)
++{
++ if(minor(d)!=0 || cmd!=SWEET_AUDIO_SET_VOLUME)return ENOTTY;
++ struct sweet_audio_volume *v=(void *)data;if(v->below>720 || v->muted>1)return EINVAL;
++ lck_mtx_lock(&pcm_ring_lock);pcm_volume=*v;
++ if(v->muted)memset(&pcm_ring,0,sizeof pcm_ring);
++ lck_mtx_unlock(&pcm_ring_lock);return 0;
++}
++static const struct cdevsw pcm_dev_cdevsw={
++ .d_open=pcm_dev_open,.d_close=pcm_dev_close,.d_read=pcm_dev_read,.d_write=pcm_dev_write,
++ .d_ioctl=pcm_dev_ioctl,.d_stop=eno_stop,.d_reset=eno_reset,.d_ttys=NULL,.d_select=eno_select,
++ .d_mmap=eno_mmap,.d_strategy=eno_strat,.d_reserved_1=eno_getc,.d_reserved_2=eno_putc,.d_type=0,
++};
++void sweet_pcm_dev_init(void)
++{
++ if(pcm_dev_started)return;
++ pcm_dev_started=true;
++ int major=cdevsw_add(-1,&pcm_dev_cdevsw);if(major<0){printf("SWEET PCM: registration failed\n");return;}
++ /* HAL may write; only root can read the audio stream (permissions + open gate). */
++ if(!devfs_make_node(makedev(major,0),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0622,"sweet-audio")){
++  printf("SWEET PCM: device creation failed\n");return;
++ }
++ if(!devfs_make_node(makedev(major,1),DEVFS_CHAR,UID_ROOT,GID_WHEEL,0600,"sweet-pcm")){
++  printf("SWEET PCM: reader device creation failed\n");return;
++ }
++ printf("SWEET PCM: /dev/sweet-audio writer and /dev/sweet-pcm reader ready; stereo48k/s16\n");
++}
++#endif
+diff --git a/bsd/dev/sweet_pcm_ring.h b/bsd/dev/sweet_pcm_ring.h
+new file mode 100644
+index 0000000..638978b
+--- /dev/null
++++ b/bsd/dev/sweet_pcm_ring.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef SWEET_PCM_RING_H
++#define SWEET_PCM_RING_H
++#ifdef KERNEL
++#include <sys/types.h>
++#include <sys/systm.h>
++#else
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#endif
++#define SWEET_PCM_RING_FRAMES 65536u
++#define SWEET_PCM_FRAME_BYTES 4u
++/* Caller serializes access. Drop oldest complete frames on overrun; neither
++ * producer nor consumer waits. Only raw stereo signed16/48kHz frames. */
++struct sweet_pcm_ring {
++ uint8_t data[SWEET_PCM_RING_FRAMES*SWEET_PCM_FRAME_BYTES];
++ uint32_t head,tail,count;
++ uint64_t written,read,dropped;
++};
++static inline void sweet_pcm_ring_push(struct sweet_pcm_ring *r,const uint8_t *p,uint32_t n)
++{
++ r->written+=n;
++ if(n>SWEET_PCM_RING_FRAMES){uint32_t skip=n-SWEET_PCM_RING_FRAMES;p+=(size_t)skip*4;r->dropped+=skip;n=SWEET_PCM_RING_FRAMES;}
++ if(n>SWEET_PCM_RING_FRAMES-r->count){uint32_t skip=n-(SWEET_PCM_RING_FRAMES-r->count);r->tail=(r->tail+skip)%SWEET_PCM_RING_FRAMES;r->count-=skip;r->dropped+=skip;}
++ uint32_t first=n<SWEET_PCM_RING_FRAMES-r->head?n:SWEET_PCM_RING_FRAMES-r->head;
++ memcpy(r->data+(size_t)r->head*4,p,(size_t)first*4);
++ memcpy(r->data,p+(size_t)first*4,(size_t)(n-first)*4);
++ r->head=(r->head+n)%SWEET_PCM_RING_FRAMES;r->count+=n;
++}
++static inline uint32_t sweet_pcm_ring_pull(struct sweet_pcm_ring *r,uint8_t *p,uint32_t n)
++{
++ if(n>r->count)n=r->count;
++ uint32_t first=n<SWEET_PCM_RING_FRAMES-r->tail?n:SWEET_PCM_RING_FRAMES-r->tail;
++ memcpy(p,r->data+(size_t)r->tail*4,(size_t)first*4);
++ memcpy(p+(size_t)first*4,r->data,(size_t)(n-first)*4);
++ r->tail=(r->tail+n)%SWEET_PCM_RING_FRAMES;r->count-=n;r->read+=n;return n;
++}
++#endif
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index 3d99eee..606d57f 100755
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -41,6 +41,7 @@ extern boolean_t pmap_valid_address(uint64_t pa);
+ extern vm_map_address_t phystokv(uint64_t pa);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void _disable_preemption(void);
+ extern void _enable_preemption(void);
+ void sweet_pmem_init(void);
+@@ -75,6 +76,27 @@ struct pmem_rpmh {
+ #define PMEM_RPMH       _IOW('P', 5, struct pmem_rpmh)
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ 
++/*
++ * 0206: apps-SMMU (0x15000000) streams for the audio DSP, in the kernel: on sweet wland's own reads of the SMMU through
++ * /dev/pmem stalled a CPU (0141, 0191c) while the kernel's (WLAN 0149, IPA 0193) work. For the ADSP port of ios-flame
++ * adspboot (smmu.c, MIT): op 1 = SIDs through a translation-off bank (identity, as WLAN), op 2 = SIDs through a
++ * translating bank (AArch64 S1, 39-bit, 4 KB pages: iova and iova|alias -> pa, the buffer one of our allocations;
++ * reference values of the SM7150 sound_sm7150.c as ios-flame au9: SCTLR 0x1127, TCR 0x00803519, TCR2 0x38011, MAIR0
++ * 0xf404ff44, CBAR 0x1f300, leaf 0xe43), op 3 = the fault state of the bank a SID goes to (read only).
++ */
++struct pmem_smmu {
++	uint32_t op;            /* 1 identity, 2 translate, 3 status */
++	uint32_t nsid;          /* 1..8 */
++	uint16_t sid[8];
++	uint32_t mask;          /* op 1: SMR mask */
++	int32_t  cb;            /* out */
++	uint64_t iova, alias, pa, len;  /* op 2 */
++	uint32_t fsr, fsynr0;   /* op 3 out */
++	uint64_t far;           /* op 3 out */
++	int32_t  slot[8];       /* out: SMR per SID */
++};
++#define PMEM_SMMU       _IOWR('P', 7, struct pmem_smmu)
++
+ #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
+ #define PMEM_WIN        0x200000ULL
+ 
+@@ -277,6 +299,262 @@ pm_do_alloc(struct pmem_alloc *a)
+ 	return 0;
+ }
+ 
++/* ---- 0206: apps-SMMU streams for the audio DSP ---- */
++#define SM_PA           0x15000000ULL
++static volatile uint32_t *sm_gr0, *sm_gr1, *sm_cbp[128];
++static uint32_t sm_nsmr, sm_ncb, sm_npage;
++static uint64_t sm_taken[2];
++
++static int
++sm_map(void)
++{
++	if (sm_gr0) {
++		return 0;
++	}
++	volatile uint32_t *g0 = (volatile uint32_t *)ml_io_map(SM_PA, 0x1000);
++	if (!g0) {
++		return ENOMEM;
++	}
++	const uint32_t id0 = g0[0x20 / 4], id1 = g0[0x24 / 4];
++	const uint64_t psize = (id1 >> 31) ? 0x10000 : 0x1000;
++	sm_nsmr = id0 & 0xff;
++	sm_ncb = id1 & 0xff;
++	sm_npage = 1u << (((id1 >> 28) & 7) + 1);
++	if (psize != 0x1000 || sm_nsmr > 128 || sm_ncb > 128 || ((uint64_t)sm_npage + sm_ncb) * psize > 0x100000) {
++		printf("SWEET SMMU: ADSP: unexpected geometry smr=%u cb=%u page=%#llx x %u\n", sm_nsmr, sm_ncb, psize, sm_npage);
++		return ENODEV;
++	}
++	sm_gr1 = (volatile uint32_t *)ml_io_map(SM_PA + 0x1000, 0x1000);
++	if (!sm_gr1) {
++		return ENOMEM;
++	}
++	sm_gr0 = g0;
++	return 0;
++}
++
++static volatile uint32_t *
++sm_cb(uint32_t c)
++{
++	if (c >= sm_ncb) {
++		return NULL;
++	}
++	if (!sm_cbp[c]) {
++		sm_cbp[c] = (volatile uint32_t *)ml_io_map(SM_PA + ((uint64_t)sm_npage + c) * 0x1000, 0x1000);
++	}
++	return sm_cbp[c];
++}
++
++/* a free bank: no valid SMR's S2CR points at it, CBAR 0, SCTLR.M 0, not taken by us before */
++static int
++sm_free_cb(void)
++{
++	uint64_t used[2] = {sm_taken[0], sm_taken[1]};
++	for (uint32_t i = 0; i < sm_nsmr; i++) {
++		const uint32_t smr = sm_gr0[(0x800 + 4 * i) / 4], s2cr = sm_gr0[(0xc00 + 4 * i) / 4];
++		if ((smr >> 31) && ((s2cr >> 16) & 3) == 0) {
++			used[(s2cr & 0xff) / 64] |= 1ull << ((s2cr & 0xff) % 64);
++		}
++	}
++	for (uint32_t c = 0; c < sm_ncb; c++) {
++		volatile uint32_t *cbp;
++		if (used[c / 64] & (1ull << (c % 64)) || sm_gr1[c] != 0 || !(cbp = sm_cb(c)) || (cbp[0] & 1)) {
++			continue;
++		}
++		sm_taken[c / 64] |= 1ull << (c % 64);
++		return (int)c;
++	}
++	return -1;
++}
++
++/* route each SID to bank cb with its own SMR (an exact SMR for the SID is reused); each write read back (0192) */
++static int
++sm_route(struct pmem_smmu *q, uint32_t mask, int cb)
++{
++	for (uint32_t k = 0; k < q->nsid; k++) {
++		const uint32_t want = (1u << 31) | ((mask & 0x7fff) << 16) | (q->sid[k] & 0x7fff);
++		int slot = -1;
++		for (uint32_t i = 0; i < sm_nsmr && slot < 0; i++) {
++			if ((sm_gr0[(0x800 + 4 * i) / 4] & 0x80007fffu) == ((1u << 31) | q->sid[k])) {
++				slot = (int)i;
++			}
++		}
++		for (uint32_t i = 0; i < sm_nsmr && slot < 0; i++) {
++			if (sm_gr0[(0x800 + 4 * i) / 4] >> 31) {
++				continue;
++			}
++			sm_gr0[(0xc00 + 4 * i) / 4] = (uint32_t)cb;
++			sm_gr0[(0x800 + 4 * i) / 4] = want;
++			if (sm_gr0[(0x800 + 4 * i) / 4] == want && (sm_gr0[(0xc00 + 4 * i) / 4] & 0xff) == (uint32_t)cb) {
++				slot = (int)i;
++			} else {
++				sm_gr0[(0x800 + 4 * i) / 4] = 0;    /* refused (owned elsewhere): clear, next */
++			}
++		}
++		if (slot < 0) {
++			printf("SWEET SMMU: ADSP %#x: no SMR takes it\n", q->sid[k]);
++			return ENOSPC;
++		}
++		sm_gr0[(0xc00 + 4 * slot) / 4] = (uint32_t)cb;
++		sm_gr0[(0x800 + 4 * slot) / 4] = want;
++		q->slot[k] = slot;
++	}
++	sm_gr0[0x70 / 4] = 0;                       /* sTLBGSYNC */
++	for (int i = 0; i < 1000 && (sm_gr0[0x74 / 4] & 1); i++) {
++		delay(1000);
++	}
++	for (uint32_t k = 0; k < q->nsid; k++) {
++		printf("SWEET SMMU: ADSP %#x -> CB%d via SMR%d: SMR %#x S2CR %#x\n", q->sid[k], cb, q->slot[k],
++		    sm_gr0[(0x800 + 4 * q->slot[k]) / 4], sm_gr0[(0xc00 + 4 * q->slot[k]) / 4]);
++	}
++	return 0;
++}
++
++static int
++sm_identity(struct pmem_smmu *q)
++{
++	int cb = sm_free_cb();
++	volatile uint32_t *cbp = cb >= 0 ? sm_cb((uint32_t)cb) : NULL;
++	if (!cbp) {
++		printf("SWEET SMMU: ADSP identity: no free bank\n");
++		return ENOSPC;
++	}
++	cbp[0] = 0;
++	cbp[0x58 / 4] = 0xffffffff;
++	cbp[0x20 / 4] = 0;
++	cbp[0x24 / 4] = 0;
++	cbp[0x30 / 4] = 0;
++	cbp[0x10 / 4] = 0;
++	cbp[0x38 / 4] = 0;
++	cbp[0x3c / 4] = 0;
++	sm_gr1[(0x800 + 4 * cb) / 4] = 0x00000001;  /* CBA2R: AArch64 */
++	sm_gr1[cb] = 0x0001f000;                    /* CBAR: S1, S2 bypass */
++	cbp[0] = 0x000000e0;                        /* SCTLR: CFCFG | CFIE | CFRE, M = 0 */
++	q->cb = cb;
++	return sm_route(q, q->mask, cb);
++}
++
++static int
++sm_translate(struct pmem_smmu *q)
++{
++	if (!q->len || ((q->iova | q->pa | q->len) & 0xfff) || q->iova + q->len > (1ull << 32) ||
++	    ((q->iova ^ (q->iova + q->len - 1)) >> 21) || (q->alias & ((1ull << 30) - 1)) || q->alias >= (1ull << 39)) {
++		return EINVAL;  /* one 2 MB block below 4 GB, 4 KB aligned; the alias whole GBs */
++	}
++	bool ours = false;
++	for (int i = 0; i < PMEM_LIST_MAX && !ours; i++) {
++		ours = pm_alloc[i].va && q->pa >= pm_alloc[i].pa && q->pa + q->len <= pm_alloc[i].pa + pm_alloc[i].size;
++	}
++	if (!ours) {
++		printf("SWEET SMMU: ADSP translate: %#llx+%#llx is not a /dev/pmem allocation\n", q->pa, q->len);
++		return EPERM;
++	}
++	vm_offset_t tva = 0;
++	if (kmem_alloc_contig(kernel_map, &tva, 3 * PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	const uint64_t tpa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)tva));
++	uint64_t *l1 = (uint64_t *)tva, *l2 = (uint64_t *)(tva + PAGE_SIZE), *l3 = (uint64_t *)(tva + 2 * PAGE_SIZE);
++	const uint64_t leaf = 3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11;   /* 0xe43 */
++	l1[(q->iova >> 30) & 0x1ff] = (tpa + PAGE_SIZE) | 3;
++	l1[((q->iova | q->alias) >> 30) & 0x1ff] = (tpa + PAGE_SIZE) | 3;
++	l2[(q->iova >> 21) & 0x1ff] = (tpa + 2 * PAGE_SIZE) | 3;
++	for (uint64_t o = 0; o < q->len; o += 0x1000) {
++		l3[((q->iova + o) >> 12) & 0x1ff] = (q->pa + o) | leaf;
++	}
++	flush_dcache64((addr64_t)tpa, 3 * PAGE_SIZE, TRUE);    /* clean to PoC before the walker sees it */
++	int cb = sm_free_cb();
++	volatile uint32_t *cbp = cb >= 0 ? sm_cb((uint32_t)cb) : NULL;
++	if (!cbp) {
++		printf("SWEET SMMU: ADSP translate: no free bank\n");
++		return ENOSPC;    /* the 3 table pages stay allocated (small, once) */
++	}
++	const uint64_t ttbr = tpa | ((uint64_t)cb << 48);       /* ASID = bank */
++	const uint32_t tcr = 25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23, tcr2 = 1u | 1u << 4 | 7u << 15;
++	const uint32_t cbar = 1u << 16 | 3u << 8 | 0xfu << 12, sctlr = 0x1127;
++	cbp[0] = 0;
++	cbp[0x58 / 4] = 0xffffffff;
++	cbp[0x20 / 4] = (uint32_t)ttbr;
++	cbp[0x24 / 4] = (uint32_t)(ttbr >> 32);
++	cbp[0x28 / 4] = 0;
++	cbp[0x2c / 4] = 0;
++	cbp[0x30 / 4] = tcr;
++	cbp[0x10 / 4] = tcr2;
++	cbp[0x38 / 4] = 0xf404ff44;
++	cbp[0x3c / 4] = 0;
++	sm_gr1[(0x800 + 4 * cb) / 4] = 0x00000001;
++	sm_gr1[cb] = cbar;
++	cbp[0x610 / 4] = (uint32_t)cb;              /* TLBIASID */
++	cbp[0x618 / 4] = 0;                         /* TLBIALL */
++	cbp[0x7f0 / 4] = 0;                         /* TLBSYNC */
++	for (int i = 0; i < 1000 && (cbp[0x7f4 / 4] & 1); i++) {
++		delay(1000);
++	}
++	cbp[0] = sctlr;                             /* SCTLR last */
++	const uint64_t rb = ((uint64_t)cbp[0x24 / 4] << 32) | cbp[0x20 / 4];
++	const bool ok = rb == ttbr && cbp[0x30 / 4] == tcr && (cbp[0x10 / 4] & 7) == (tcr2 & 7) &&
++	    (cbp[0] & ~0x1000u) == (sctlr & ~0x1000u) && sm_gr1[cb] == cbar;
++	printf("SWEET SMMU: ADSP translate CB%d tables %#llx: %#llx+%#llx (alias %#llx) -> %#llx; TTBR0 %#llx TCR %#x TCR2 %#x "
++	    "SCTLR %#x CBAR %#x -> %s\n", cb, tpa, q->iova, q->len, q->alias, q->pa, rb, cbp[0x30 / 4], cbp[0x10 / 4], cbp[0],
++	    sm_gr1[cb], ok ? "ok" : "NOT as written");
++	if (!ok) {
++		return EIO;
++	}
++	q->cb = cb;
++	return sm_route(q, 0, cb);
++}
++
++static int
++sm_status(struct pmem_smmu *q)
++{
++	q->cb = -1;
++	for (uint32_t i = 0; i < sm_nsmr; i++) {
++		const uint32_t smr = sm_gr0[(0x800 + 4 * i) / 4];
++		if ((smr >> 31) && (smr & 0x7fff) == q->sid[0]) {
++			q->slot[0] = (int)i;
++			q->cb = (int)(sm_gr0[(0xc00 + 4 * i) / 4] & 0xff);
++			break;
++		}
++	}
++	volatile uint32_t *cbp = q->cb >= 0 ? sm_cb((uint32_t)q->cb) : NULL;
++	if (!cbp) {
++		return ENOENT;
++	}
++	q->fsr = cbp[0x58 / 4];
++	q->far = ((uint64_t)cbp[0x64 / 4] << 32) | cbp[0x60 / 4];
++	q->fsynr0 = cbp[0x68 / 4];
++	return 0;
++}
++
++static int
++pm_smmu(struct pmem_smmu *q)
++{
++	if (q->nsid < 1 || q->nsid > 8) {
++		return EINVAL;
++	}
++	for (uint32_t k = 0; k < q->nsid; k++) {
++		/* the audio DSP's streams only (stock DT: audio-ion 0x1b21, fastrpc cbs 0x1b23-0x1b28, usb audio 0x1b2f) */
++		if ((q->sid[k] & ~0xfu) != 0x1b20) {
++			printf("SWEET SMMU: refused SID %#x (only the ADSP's 0x1b20-0x1b2f)\n", q->sid[k]);
++			return EPERM;
++		}
++	}
++	int err = sm_map();
++	if (err) {
++		return err;
++	}
++	switch (q->op) {
++	case 1:
++		return sm_identity(q);
++	case 2:
++		return sm_translate(q);
++	case 3:
++		return sm_status(q);
++	default:
++		return EINVAL;
++	}
++}
++
+ static int
+ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+ {
+@@ -310,6 +588,9 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
+ 	case PMEM_SMC:
+ 		pm_smc((struct pmem_smc *)data);
+ 		break;
++	case PMEM_SMMU:     /* 0206 */
++		err = pm_smmu((struct pmem_smmu *)data);
++		break;
+ 	case PMEM_LIST: {
+ 		struct pmem_list *l = (struct pmem_list *)data;
+ 		bzero(l, sizeof(*l));
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 431ed41..fdf10fc 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -507,7 +507,8 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
+ 		}
+ 	}
+ 	const bool clock = !strcmp(res, "rfclka2");
+-	const bool arc = !strcmp(res, "cx.lvl") || !strcmp(res, "mss.lvl");
++	/* 0195: lcx.lvl/lmx.lvl, the ADSP's proxy votes (stock DT qcom,lpass vdd_lpi_cx/mx), for wland's `adsp` boot */
++	const bool arc = !strcmp(res, "cx.lvl") || !strcmp(res, "mss.lvl") || !strcmp(res, "lcx.lvl") || !strcmp(res, "lmx.lvl");
+ 	if (rail < 0 && !clock && !arc) {
+ 		printf("SWEET RPMH: userland vote for %s refused\n", res);
+ 		return EPERM;
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e9c4ff7..87402c3 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -58,6 +58,9 @@ extern void sweet_pmem_init(void);
+ extern void sweet_rpmh_ddr_raise(void);
+ extern void sweet_wlan_smmu_start(void);
+ extern void flame_wlan_init(void);
++extern void sweet_haptic_init(void);
++extern void sweet_audiohal_init(void);
++extern void sweet_amp_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -670,6 +673,9 @@ sweet_ufs_init(void)
+ 	sweet_rpmh_ddr_raise();  /* sweetddr=1: MC0/SH0 at the most, ACV apps (0174, Dana 0169 / HackiOS) */
+ 	sweet_wlan_smmu_start(); /* sweetsmmuwlan=1|2: BCM votes + WLAN SMMU stream (Wi-Fi 0132) */
+ 	flame_wlan_init();       /* /dev/wlan, en0 + Apple80211 for wifid, only with sweetwifid=1 (Wi-Fi 0135) */
++	sweet_haptic_init();     /* sweethaptic=1|2|3: AW8624 on QUP1 SE3 (bsd/dev/sweet_haptic.c) */
++	sweet_audiohal_init();   /* sweetvaudio=0|1: VirtualAudio HAL plug-in (bsd/dev/sweet_audiohal.c) */
++	sweet_amp_init();        /* sweetamp=1|2: AW882xx speaker amp probe/control (bsd/dev/sweet_amp.c) */
+ 	return 0;
+ }
+ 
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 90e68bb..145afb1 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14579,3 +14579,21 @@ fs_snapshot(__unused proc_t p, struct fs_snapshot_args *uap,
+ 
+ 	return error;
+ }
++
++
++/* 0196: bsd/dev/sweet_audiohal.c moves the VirtualAudio HAL plug-in */
++int
++sweet_vfs_mkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++}
++
++int
++sweet_vfs_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
